@@ -1,0 +1,13 @@
+{
+	"admin/system/zwrt-fix": {
+		"title": "补丁与修复",
+		"order": 72,
+		"action": {
+			"type": "view",
+			"path": "zwrt-fix/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-zwrt-fix" ]
+		}
+	}
+}

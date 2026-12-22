@@ -1,0 +1,5 @@
+config main 'main'
+	option repo 'AA9skillz-BN/OpenWRT-CI'
+	option branch 'main'
+	option use_mirror '1'
+	option auto_check '1'

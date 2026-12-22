@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+
+boot() {
+	[ -x /usr/sbin/zwrt-fix ] && /usr/sbin/zwrt-fix boot >/dev/null 2>&1 || true
+}
+
+start() {
+	boot
+}
+
+reload() {
+	[ -x /usr/sbin/zwrt-fix ] && /usr/sbin/zwrt-fix sync-cron >/dev/null 2>&1 || true
+}

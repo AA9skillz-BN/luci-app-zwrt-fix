@@ -1,0 +1,27 @@
+{
+	"luci-app-zwrt-fix": {
+		"description": "Grant access to ZWRT Patch & Self-Heal Center",
+		"read": {
+			"ubus": {
+				"luci.zwrt_fix": [
+					"status",
+					"check",
+					"preflight",
+					"audit",
+					"service_audit"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt_fix": [
+					"apply",
+					"undo",
+					"heal",
+					"service_restart",
+					"set_config"
+				]
+			}
+		}
+	}
+}

@@ -1,0 +1,1037 @@
+#!/bin/sh
+# ZWRT Patch & Self-Heal Engine (luci-app-zwrt-fix v1.0.0)
+# 100% original MIT code — pure POSIX sh + jq + curl + flock, zero resident daemons.
+set -eu
+
+SR="${ZWRT_FIX_ROOT:-}"
+CONF_PKG="zwrt_fix"
+STATE_DIR="${SR}/etc/zwrt-fix"
+APPLIED_DIR="${STATE_DIR}/applied"
+BACKUP_DIR="${STATE_DIR}/backups"
+PENDING_FILE="${STATE_DIR}/pending.json"
+REBOOT_WATCH_FILE="${STATE_DIR}/reboot-watch.json"
+AUDIT_FILE="${STATE_DIR}/audit.jsonl"
+TMP_DIR="${SR}/tmp"
+MANIFEST_CACHE="${TMP_DIR}/zwrt-fix-manifest.json"
+DASH_CACHE="${ZWRT_FIX_CACHE:-${TMP_DIR}/zwrt-fix-cache.json}"
+LOCK_FILE="${TMP_DIR}/zwrt-fix.lock"
+
+DEFAULT_MIRRORS="https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/"
+MAX_PAYLOAD_BYTES=10485760
+
+mkdir -p "$STATE_DIR" "$APPLIED_DIR" "$BACKUP_DIR" "$TMP_DIR" 2>/dev/null || true
+
+cfg_get() {
+	local key="$1" def="$2" val=""
+	if [ -z "$SR" ] && command -v uci >/dev/null 2>&1; then
+		val=$(uci -q get "${CONF_PKG}.main.${key}" 2>/dev/null || true)
+	fi
+	if [ -z "$val" ] && [ -r "${SR}/etc/config/${CONF_PKG}" ]; then
+		val=$(awk -v k="$key" '$1=="option" && $2==k {gsub(/[\x27"]/,"",$3); print $3; exit}' "${SR}/etc/config/${CONF_PKG}" 2>/dev/null || true)
+	fi
+	printf '%s' "${val:-$def}"
+}
+
+file_sha256() {
+	local f="$1"
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$f" 2>/dev/null | awk '{print tolower($1)}'
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$f" 2>/dev/null | awk '{print tolower($1)}'
+	else
+		openssl dgst -sha256 "$f" 2>/dev/null | awk '{print tolower($NF)}'
+	fi
+}
+
+current_build_tag() {
+	local f tag=""
+	for f in "${SR}/etc/ap3000m-build.tag" "${SR}/etc/zwrt-build.tag"; do
+		if [ -r "$f" ]; then
+			tag=$(head -n 1 "$f" 2>/dev/null | tr -d '\r\n')
+			[ -n "$tag" ] && break
+		fi
+	done
+	printf '%s' "$tag"
+}
+
+parse_build_date() {
+	local tag="$1" d=""
+	[ -n "$tag" ] || return 0
+	# Prefer 8-digit YYYYMMDD
+	d=$(printf '%s' "$tag" | sed -nE 's/.*(20[0-9]{6}).*/\1/p' | head -n 1)
+	if [ -n "$d" ]; then
+		printf '%s' "$d"
+		return 0
+	fi
+	# Fallback YY.MM.DD -> 20YYMMDD
+	d=$(printf '%s' "$tag" | sed -nE 's/.*(^|[^0-9])([0-9]{2})\.([0-9]{2})\.([0-9]{2})([^0-9]|$).*/20\2\3\4/p' | head -n 1)
+	printf '%s' "$d"
+}
+
+current_board_name() {
+	local b=""
+	[ -r "${SR}/tmp/sysinfo/board_name" ] && b=$(head -n 1 "${SR}/tmp/sysinfo/board_name" 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z')
+	printf '%s' "$b"
+}
+
+current_model() {
+	local m="" b=""
+	if [ -r "${SR}/etc/zwrt-ota.env" ]; then
+		m=$(sed -n 's/^ZWRT_OTA_MODEL=//p' "${SR}/etc/zwrt-ota.env" 2>/dev/null | head -n 1 | tr -d '\r\n"'\'' ' | tr 'A-Z' 'a-z')
+	fi
+	if [ -z "$m" ]; then
+		b=$(current_board_name)
+		case "$b" in
+			*,*) m="${b#*,}" ;;
+			*)   m="$b" ;;
+		esac
+	fi
+	printf '%s' "$m"
+}
+
+free_overlay_kb() {
+	local target="${SR:-/}"
+	[ -d "${SR}/overlay" ] && target="${SR}/overlay"
+	df -Pk "$target" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0
+}
+
+valid_patch_id() {
+	local id="${1:-}"
+	case "$id" in
+		''|*[!A-Za-z0-9._-]*) return 1 ;;
+	esac
+	[ "${#id}" -ge 3 ] && [ "${#id}" -le 64 ] || return 1
+	case "$id" in
+		[A-Za-z0-9]*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+valid_repo() {
+	printf '%s' "${1:-}" | grep -qE '^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,64}$'
+}
+
+valid_branch() {
+	local br="${1:-}"
+	case "$br" in *..*|"") return 1 ;; esac
+	printf '%s' "$br" | grep -qE '^[A-Za-z0-9._/-]{1,64}$'
+}
+
+valid_sha256() {
+	printf '%s' "${1:-}" | grep -qE '^[0-9a-fA-F]{64}$'
+}
+
+valid_mode() {
+	case "${1:-}" in
+		0600|0644|0755|600|644|755) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+valid_service() {
+	case "${1:-}" in
+		rpcd|uhttpd|dnsmasq|firewall|network|fm350d|zwrt-fancontrol|zwrt-behav|zwrt-pbr|zwrt-ledsched|cron)
+			return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+valid_src() {
+	local src="${1:-}"
+	case "$src" in
+		""|/*|*".."*|*[!A-Za-z0-9._/-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+valid_dst() {
+	local dst="${1:-}"
+	case "$dst" in
+		""|*".."*|*[!A-Za-z0-9/._+-]*) return 1 ;;
+	esac
+	case "$dst" in
+		/etc/config/*|/etc/passwd|/etc/shadow|/etc/dropbear/*) return 1 ;;
+	esac
+	case "$dst" in
+		/usr/*|/www/*|/lib/*|/etc/init.d/*|/etc/hotplug.d/*|/etc/sysctl.d/*|/etc/uci-defaults/*) ;;
+		*) return 1 ;;
+	esac
+	# Reject symlink traversal on target or existing parent path inside SR
+	local check_p="${SR}${dst}"
+	if [ -L "$check_p" ]; then
+		return 1
+	fi
+	local parent="${dst%/*}"
+	while [ -n "$parent" ] && [ "$parent" != "/" ]; do
+		if [ -L "${SR}${parent}" ]; then
+			return 1
+		fi
+		parent="${parent%/*}"
+	done
+	return 0
+}
+
+append_audit() {
+	local action="$1" pid="$2" ok_flag="$3" reason="$4" detail="$5"
+	mkdir -p "$STATE_DIR" 2>/dev/null || true
+	local ts line
+	ts=$(date +%s)
+	line=$(jq -cn --argjson ts "$ts" --arg action "$action" --arg id "$pid" \
+		--argjson ok "$ok_flag" --arg reason "$reason" --arg detail "$detail" \
+		'{ts:$ts,action:$action,id:$id,ok:$ok,reason:$reason,detail:$detail}')
+	printf '%s\n' "$line" >> "$AUDIT_FILE"
+	# Cap at last 100 entries
+	if [ -f "$AUDIT_FILE" ]; then
+		local cnt
+		cnt=$(wc -l < "$AUDIT_FILE" | tr -d ' ')
+		if [ "$cnt" -gt 100 ]; then
+			tail -n 100 "$AUDIT_FILE" > "${AUDIT_FILE}.tmp" && mv -f "${AUDIT_FILE}.tmp" "$AUDIT_FILE"
+		fi
+	fi
+}
+
+check_syntax() {
+	local src="$1" dst="$2" shebang=""
+	case "$dst" in
+		*.json)
+			jq empty "$src" >/dev/null 2>&1 || return 1 ;;
+		*.uc)
+			if command -v ucode >/dev/null 2>&1; then
+				ucode -c -o /dev/null "$src" >/dev/null 2>&1 \
+					|| ucode -cmodule -o /dev/null "$src" >/dev/null 2>&1 \
+					|| return 1
+			fi ;;
+		*)
+			shebang=$(head -n 1 "$src" 2>/dev/null | tr -d '\r')
+			case "$dst" in
+				*.sh) sh -n "$src" >/dev/null 2>&1 || return 1 ;;
+				*)
+					case "$shebang" in
+						'#!/bin/sh'*|'#!/usr/bin/env sh'*) sh -n "$src" >/dev/null 2>&1 || return 1 ;;
+						'#!/usr/bin/ucode'*|'#!/usr/bin/env ucode'*)
+							if command -v ucode >/dev/null 2>&1; then
+								ucode -c -o /dev/null "$src" >/dev/null 2>&1 || return 1
+							fi ;;
+					esac ;;
+			esac ;;
+	esac
+	return 0
+}
+
+# TRUST BOUNDARY: manifest.json MUST ONLY be fetched from official GitHub (NEVER domestic mirrors).
+fetch_manifest() {
+	local repo branch tmp_m api_url raw_url
+	repo=$(cfg_get repo "AA9skillz-BN/OpenWRT-CI")
+	branch=$(cfg_get branch "main")
+	valid_repo "$repo" || return 1
+	valid_branch "$branch" || return 1
+
+	tmp_m="${MANIFEST_CACHE}.tmp.$$"
+	rm -f "$tmp_m"
+	api_url="https://api.github.com/repos/${repo}/contents/Patches/manifest.json?ref=${branch}"
+	raw_url="https://raw.githubusercontent.com/${repo}/${branch}/Patches/manifest.json"
+
+	if ! curl -fsSL --connect-timeout 5 --max-time 15 \
+		-H "Accept: application/vnd.github.raw+json" \
+		-H "User-Agent: zwrt-fix/1.0" \
+		-o "$tmp_m" "$api_url" >/dev/null 2>&1; then
+		rm -f "$tmp_m"
+		curl -fsSL --connect-timeout 5 --max-time 15 \
+			-H "User-Agent: zwrt-fix/1.0" \
+			-o "$tmp_m" "$raw_url" >/dev/null 2>&1 || { rm -f "$tmp_m"; return 1; }
+	fi
+
+	if ! jq -e '.schema == 1 and (.patches | type == "array")' "$tmp_m" >/dev/null 2>&1; then
+		rm -f "$tmp_m"
+		return 1
+	fi
+	mv -f "$tmp_m" "$MANIFEST_CACHE"
+	return 0
+}
+
+ensure_manifest() {
+	if [ -s "$MANIFEST_CACHE" ] && jq -e '.schema == 1 and (.patches | type == "array")' "$MANIFEST_CACHE" >/dev/null 2>&1; then
+		return 0
+	fi
+	fetch_manifest
+}
+
+# Payload files MAY use domestic mirrors when use_mirror=1, ALWAYS verified against authoritative sha256.
+download_payload() {
+	local src="$1" dest="$2" want_sha="$3"
+	local repo branch use_m raw_url m url ok=0 actual
+	repo=$(cfg_get repo "AA9skillz-BN/OpenWRT-CI")
+	branch=$(cfg_get branch "main")
+	use_m=$(cfg_get use_mirror "1")
+	raw_url="https://raw.githubusercontent.com/${repo}/${branch}/${src}"
+	want_sha=$(printf '%s' "$want_sha" | tr 'A-Z' 'a-z')
+
+	if [ "$use_m" = "1" ]; then
+		for m in $DEFAULT_MIRRORS; do
+			case "$m" in */) url="${m}${raw_url}" ;; *) url="${m}/${raw_url}" ;; esac
+			rm -f "$dest"
+			if curl -fsSL --connect-timeout 5 --max-time 25 --max-filesize "$MAX_PAYLOAD_BYTES" -o "$dest" "$url" >/dev/null 2>&1 && [ -f "$dest" ]; then
+				ok=1
+				break
+			fi
+		done
+	fi
+	if [ "$ok" = "0" ]; then
+		rm -f "$dest"
+		if curl -fsSL --connect-timeout 5 --max-time 25 --max-filesize "$MAX_PAYLOAD_BYTES" -o "$dest" "$raw_url" >/dev/null 2>&1 && [ -f "$dest" ]; then
+			ok=1
+		fi
+	fi
+	if [ "$ok" = "0" ]; then
+		rm -f "$dest"
+		return 2
+	fi
+	actual=$(file_sha256 "$dest")
+	if [ "$actual" != "$want_sha" ]; then
+		rm -f "$dest"
+		return 3
+	fi
+	return 0
+}
+
+annotate_manifest_json() {
+	local cur_tag cur_date cur_model cur_board tmp_app
+	cur_tag=$(current_build_tag)
+	cur_date=$(parse_build_date "$cur_tag")
+	cur_model=$(current_model)
+	cur_board=$(current_board_name)
+
+	tmp_app="${TMP_DIR}/.zfx-app.$$"
+	printf '{}\n' > "$tmp_app"
+	for f in "${APPLIED_DIR}"/*.json; do
+		[ -f "$f" ] || continue
+		jq -c --slurpfile rec "$f" '.[$rec[0].id] = $rec[0]' "$tmp_app" > "${tmp_app}.n" && mv -f "${tmp_app}.n" "$tmp_app"
+	done
+
+	local rw_id=""
+	[ -s "$REBOOT_WATCH_FILE" ] && rw_id=$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)
+
+	jq -c --arg bdate "$cur_date" --arg model "$cur_model" --arg board "$cur_board" \
+		--arg rw_id "$rw_id" --slurpfile app "$tmp_app" '
+		.patches | map(
+			. as $p
+			| (($p.models // ["all"]) | map(ascii_downcase)) as $ms
+			| (($ms | index("all")) != null or ($model != "" and ($ms | index($model)) != null) or ($board != "" and ($ms | index($board)) != null)) as $m_ok
+			| ($p.min_build // "") as $minb
+			| ($p.max_build // "") as $maxb
+			| (if ($minb == "" and $maxb == "") then {ok:true, reason:""}
+			   elif ($bdate == "") then {ok:false, reason:"无法解析本机固件构建日期，已按安全策略拒绝"}
+			   elif ($minb != "" and ($bdate < $minb)) then {ok:false, reason:("当前固件日期 " + $bdate + " 早于最低要求 " + $minb)}
+			   elif ($maxb != "" and ($bdate > $maxb)) then {ok:false, reason:("当前固件日期 " + $bdate + " 晚于适用上限 " + $maxb)}
+			   else {ok:true, reason:""} end) as $b_chk
+			| ($app[0][$p.id] // null) as $st
+			| ($m_ok and $b_chk.ok) as $elig
+			| (if ($m_ok | not) then "不适用于当前机型" elif ($b_chk.ok | not) then $b_chk.reason else "" end) as $reason
+			| $p + {
+				eligible: $elig,
+				ineligible_reason: $reason,
+				applied: ($st != null),
+				applied_at: ($st.applied_at // 0),
+				verified: ($st.verified // false),
+				reboot_watch: ($rw_id == $p.id)
+			}
+		)
+	' "$MANIFEST_CACHE"
+	rm -f "$tmp_app"
+}
+
+write_dash_cache_from_patches() {
+	local patches_json="$1" ts
+	ts=$(date +%s)
+	mkdir -p "$(dirname "$DASH_CACHE")" 2>/dev/null || true
+	printf '%s' "$patches_json" | jq -cn --argjson ts "$ts" --slurpfile ps /dev/stdin '
+		($ps[0] // []) as $arr |
+		{
+			pending_count: ([$arr[] | select(.eligible == true and .applied == false)] | length),
+			critical_count: ([$arr[] | select(.eligible == true and .applied == false and .severity == "critical")] | length),
+			checked_at: $ts
+		}
+	' > "${DASH_CACHE}.tmp" && mv -f "${DASH_CACHE}.tmp" "$DASH_CACHE" 2>/dev/null || true
+}
+
+refresh_dash_cache_if_manifest() {
+	if [ -s "$MANIFEST_CACHE" ] && jq -e '.schema == 1' "$MANIFEST_CACHE" >/dev/null 2>&1; then
+		local ps
+		ps=$(annotate_manifest_json)
+		write_dash_cache_from_patches "$ps"
+	else
+		mkdir -p "$(dirname "$DASH_CACHE")" 2>/dev/null || true
+		jq -cn --argjson ts "$(date +%s)" '{pending_count:0,critical_count:0,checked_at:$ts}' \
+			> "${DASH_CACHE}.tmp" && mv -f "${DASH_CACHE}.tmp" "$DASH_CACHE" 2>/dev/null || true
+	fi
+}
+
+cmd_status() {
+	local repo branch use_m auto_c tag bdate model board applied_cnt=0 pending_cnt=0 crit_cnt=0 checked_at=0 rw_id=""
+	repo=$(cfg_get repo "AA9skillz-BN/OpenWRT-CI")
+	branch=$(cfg_get branch "main")
+	use_m=$(cfg_get use_mirror "1")
+	auto_c=$(cfg_get auto_check "1")
+	tag=$(current_build_tag)
+	bdate=$(parse_build_date "$tag")
+	model=$(current_model)
+	board=$(current_board_name)
+	for f in "${APPLIED_DIR}"/*.json; do
+		[ -f "$f" ] && applied_cnt=$((applied_cnt + 1))
+	done
+	[ -s "$REBOOT_WATCH_FILE" ] && rw_id=$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)
+	local patches_json="[]"
+	if [ -s "$MANIFEST_CACHE" ] && jq -e '.schema == 1' "$MANIFEST_CACHE" >/dev/null 2>&1; then
+		patches_json=$(annotate_manifest_json)
+		pending_cnt=$(printf '%s' "$patches_json" | jq '[.[] | select(.eligible == true and .applied == false)] | length')
+		crit_cnt=$(printf '%s' "$patches_json" | jq '[.[] | select(.eligible == true and .applied == false and .severity == "critical")] | length')
+	fi
+	if [ -s "$DASH_CACHE" ]; then
+		checked_at=$(jq -r '.checked_at // 0' "$DASH_CACHE" 2>/dev/null || echo 0)
+		case "$checked_at" in ''|*[!0-9]*) checked_at=0 ;; esac
+	fi
+	jq -cn --arg version "1.0.0" --arg repo "$repo" --arg branch "$branch" \
+		--argjson use_mirror "$( [ "$use_m" = "1" ] && echo true || echo false )" \
+		--argjson auto_check "$( [ "$auto_c" = "1" ] && echo true || echo false )" \
+		--arg build_tag "$tag" --arg build_date "$bdate" --arg model "$model" --arg board "$board" \
+		--argjson applied_count "$applied_cnt" --argjson pending_count "$pending_cnt" \
+		--argjson critical_count "$crit_cnt" --argjson checked_at "$checked_at" \
+		--arg reboot_watch_id "$rw_id" --argjson patches "$patches_json" \
+		'{ok:true,version:$version,repo:$repo,branch:$branch,use_mirror:$use_mirror,auto_check:$auto_check,
+		  build_tag:$build_tag,build_date:$build_date,model:$model,board:$board,
+		  applied_count:$applied_count,pending_count:$pending_count,critical_count:$critical_count,
+		  checked_at:$checked_at,reboot_watch_id:$reboot_watch_id,patches:$patches}'
+}
+
+cmd_check() {
+	local write_cache=0
+	while [ $# -gt 0 ]; do
+		case "$1" in --cache) write_cache=1 ;; esac
+		shift
+	done
+	if ! fetch_manifest; then
+		jq -cn '{ok:false,error:"从官方 GitHub 获取补丁清单 Patches/manifest.json 失败，请检查网络连接或仓库配置"}'
+		return 1
+	fi
+	local patches_json ts pending_cnt crit_cnt
+	patches_json=$(annotate_manifest_json)
+	write_dash_cache_from_patches "$patches_json"
+	ts=$(date +%s)
+	pending_cnt=$(printf '%s' "$patches_json" | jq '[.[] | select(.eligible == true and .applied == false)] | length')
+	crit_cnt=$(printf '%s' "$patches_json" | jq '[.[] | select(.eligible == true and .applied == false and .severity == "critical")] | length')
+	jq -cn --argjson checked_at "$ts" --arg repo "$(cfg_get repo 'AA9skillz-BN/OpenWRT-CI')" \
+		--arg branch "$(cfg_get branch 'main')" --arg build_tag "$(current_build_tag)" \
+		--arg build_date "$(parse_build_date "$(current_build_tag)")" --arg model "$(current_model)" \
+		--argjson pending_count "$pending_cnt" --argjson critical_count "$crit_cnt" \
+		--argjson patches "$patches_json" \
+		'{ok:true,checked_at:$checked_at,repo:$repo,branch:$branch,build_tag:$build_tag,build_date:$build_date,
+		  model:$model,pending_count:$pending_count,critical_count:$critical_count,patches:$patches}'
+}
+
+validate_patch_object() {
+	local pjson="$1"
+	local pid
+	pid=$(printf '%s' "$pjson" | jq -r '.id // ""')
+	valid_patch_id "$pid" || { printf '补丁 ID 格式非法'; return 1; }
+
+	local svcs svc
+	svcs=$(printf '%s' "$pjson" | jq -r '(.reload_services // [])[]' 2>/dev/null || true)
+	for svc in $svcs; do
+		valid_service "$svc" || { printf '不允许的服务重载目标: %s' "$svc"; return 1; }
+	done
+
+	local fcnt idx=0
+	fcnt=$(printf '%s' "$pjson" | jq '(.files // []) | length')
+	[ "$fcnt" -gt 0 ] || { printf '补丁不包含任何文件条目'; return 1; }
+	while [ "$idx" -lt "$fcnt" ]; do
+		local src dst mode sha
+		src=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].src // ""')
+		dst=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].dst // ""')
+		mode=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].mode // "0644"')
+		sha=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].sha256 // ""')
+		valid_src "$src" || { printf '非法源文件路径: %s' "$src"; return 1; }
+		valid_dst "$dst" || { printf '安全校验拒绝目标路径: %s' "$dst"; return 1; }
+		valid_mode "$mode" || { printf '非法文件权限模式: %s' "$mode"; return 1; }
+		valid_sha256 "$sha" || { printf '缺少有效 SHA-256 校验值: %s' "$dst"; return 1; }
+		idx=$((idx + 1))
+	done
+	return 0
+}
+
+cmd_preflight() {
+	local id="${1:-}"
+	valid_patch_id "$id" || { jq -cn '{ok:false,error:"补丁 ID 格式非法"}'; return 1; }
+	ensure_manifest || { jq -cn '{ok:false,error:"无法读取权威补丁清单"}'; return 1; }
+	local patches_json pjson
+	patches_json=$(annotate_manifest_json)
+	pjson=$(printf '%s' "$patches_json" | jq -c --arg id "$id" '.[] | select(.id == $id)' | head -n 1)
+	[ -n "$pjson" ] || { jq -cn '{ok:false,error:"清单中未找到该补丁"}'; return 1; }
+
+	local verr=""
+	if ! verr=$(validate_patch_object "$pjson"); then
+		jq -cn --arg err "$verr" '{ok:false,error:$err}'
+		return 1
+	fi
+
+	local tmp_fl="${TMP_DIR}/.zfx-pf.$$"
+	: > "$tmp_fl"
+	local fcnt idx=0
+	fcnt=$(printf '%s' "$pjson" | jq '.files | length')
+	while [ "$idx" -lt "$fcnt" ]; do
+		local dst mode sha exists=false cur_sha="" act="create"
+		dst=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].dst')
+		mode=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].mode // "0644"')
+		sha=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].sha256')
+		if [ -f "${SR}${dst}" ]; then
+			exists=true
+			act="replace"
+			cur_sha=$(file_sha256 "${SR}${dst}")
+		fi
+		jq -cn --arg dst "$dst" --arg mode "$mode" --argjson exists "$exists" \
+			--arg current_sha256 "$cur_sha" --arg target_sha256 "$sha" --arg action "$act" \
+			'{dst:$dst,mode:$mode,exists:$exists,current_sha256:$current_sha256,target_sha256:$target_sha256,action:$action}' >> "$tmp_fl"
+		idx=$((idx + 1))
+	done
+	jq -sc --argjson patch "$pjson" '{ok:true,patch:$patch,files:.}' "$tmp_fl"
+	rm -f "$tmp_fl"
+}
+
+reload_services_list() {
+	local svcs="$1" svc
+	rm -f "${SR}/tmp/luci-indexcache"* 2>/dev/null || true
+	rm -rf "${SR}/tmp/luci-modulecache" 2>/dev/null || true
+	[ -z "$SR" ] || return 0
+	for svc in $svcs; do
+		valid_service "$svc" || continue
+		[ -x "/etc/init.d/${svc}" ] && "/etc/init.d/${svc}" reload >/dev/null 2>&1 || true
+	done
+}
+
+probe_luci_health() {
+	local port=""
+	if [ -z "$SR" ] && command -v uci >/dev/null 2>&1; then
+		port=$(uci -q get uhttpd.main.listen_http 2>/dev/null | tr ' ' '\n' | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+	fi
+	curl -fsS -o /dev/null --connect-timeout 2 --max-time 3 "http://127.0.0.1:${port:-80}/" >/dev/null 2>&1 || return 1
+	if command -v ubus >/dev/null 2>&1; then
+		ubus call system board >/dev/null 2>&1 || return 1
+	fi
+	return 0
+}
+
+cmd_watch() {
+	local id="${1:-}"
+	valid_patch_id "$id" || return 1
+	local interval="${ZWRT_FIX_WATCH_INTERVAL:-15}"
+	case "$interval" in ''|*[!0-9]*) interval=15 ;; esac
+
+	local step=0 ok_streak=0 fail_streak=0
+	while [ "$step" -lt 6 ]; do
+		[ "$step" -gt 0 ] && [ "$interval" -gt 0 ] && sleep "$interval"
+		if probe_luci_health; then
+			ok_streak=$((ok_streak + 1))
+			fail_streak=0
+			if [ "$ok_streak" -ge 2 ]; then
+				if [ -f "${APPLIED_DIR}/${id}.json" ]; then
+					jq -c '.verified = true' "${APPLIED_DIR}/${id}.json" > "${APPLIED_DIR}/${id}.json.tmp" \
+						&& mv -f "${APPLIED_DIR}/${id}.json.tmp" "${APPLIED_DIR}/${id}.json"
+				fi
+				if [ -f "$REBOOT_WATCH_FILE" ] && [ "$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)" = "$id" ]; then
+					rm -f "$REBOOT_WATCH_FILE"
+				fi
+				append_audit "watchdog_verified" "$id" true "healthy" "LuCI 健康探测连续 2 次通过，看门狗退出"
+				return 0
+			fi
+		else
+			fail_streak=$((fail_streak + 1))
+			ok_streak=0
+			if [ "$fail_streak" -ge 3 ]; then
+				cmd_undo "$id" --force --reason watchdog_rollback >/dev/null 2>&1 || true
+				if [ -f "$REBOOT_WATCH_FILE" ] && [ "$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)" = "$id" ]; then
+					rm -f "$REBOOT_WATCH_FILE"
+				fi
+				if [ -z "$SR" ]; then
+					[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+					[ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1 || true
+				fi
+				return 0
+			fi
+		fi
+		step=$((step + 1))
+	done
+	return 0
+}
+
+cmd_apply() (
+	local id="${1:-}"
+	valid_patch_id "$id" || { jq -cn '{ok:false,error:"补丁 ID 格式非法"}'; exit 1; }
+	if command -v flock >/dev/null 2>&1; then
+		exec 9>"$LOCK_FILE"
+		flock -n 9 || { jq -cn '{ok:false,error:"另一个补丁事务正在进行，请稍候"}'; exit 1; }
+	fi
+	if [ -f "${APPLIED_DIR}/${id}.json" ]; then
+		jq -cn '{ok:false,error:"该补丁已应用，无需重复操作"}'
+		exit 1
+	fi
+	ensure_manifest || { jq -cn '{ok:false,error:"无法读取权威补丁清单"}'; exit 1; }
+	local patches_json pjson
+	patches_json=$(annotate_manifest_json)
+	pjson=$(printf '%s' "$patches_json" | jq -c --arg id "$id" '.[] | select(.id == $id)' | head -n 1)
+	[ -n "$pjson" ] || { jq -cn '{ok:false,error:"清单中未找到指定补丁"}'; exit 1; }
+
+	local elig reason
+	elig=$(printf '%s' "$pjson" | jq -r '.eligible')
+	if [ "$elig" != "true" ]; then
+		reason=$(printf '%s' "$pjson" | jq -r '.ineligible_reason // "补丁不适用于当前系统"')
+		jq -cn --arg err "$reason" '{ok:false,error:$err}'
+		exit 1
+	fi
+
+	local verr=""
+	if ! verr=$(validate_patch_object "$pjson"); then
+		jq -cn --arg err "$verr" '{ok:false,error:$err}'
+		exit 1
+	fi
+
+	local stage
+	stage=$(mktemp -d "${TMP_DIR}/zwrt-fix-stage.XXXXXX") || { jq -cn '{ok:false,error:"无法创建临时目录"}'; exit 1; }
+	trap 'rm -rf "$stage"' EXIT
+
+	local fcnt idx=0
+	fcnt=$(printf '%s' "$pjson" | jq '.files | length')
+	while [ "$idx" -lt "$fcnt" ]; do
+		local src dst mode sha st_file dl_rc=0
+		src=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].src')
+		dst=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].dst')
+		mode=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].mode // "0644"')
+		sha=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].sha256')
+		st_file="${stage}/f_${idx}"
+		download_payload "$src" "$st_file" "$sha" || dl_rc=$?
+		if [ "$dl_rc" -eq 2 ]; then
+			jq -cn --arg err "下载补丁载荷失败: ${src}" '{ok:false,error:$err}'; exit 1
+		elif [ "$dl_rc" -eq 3 ]; then
+			jq -cn --arg err "SHA-256 校验失败，已拒绝写入: ${dst}" '{ok:false,error:$err}'; exit 1
+		fi
+		if ! check_syntax "$st_file" "$dst"; then
+			jq -cn --arg err "语法预检失败，已拒绝写入: ${dst}" '{ok:false,error:$err}'; exit 1
+		fi
+		idx=$((idx + 1))
+	done
+
+	# Prepare backup of existing files & list of newly added files
+	local exist_list="${stage}/exist.list" added_list="${stage}/added.list" cur_tag
+	: > "$exist_list"; : > "$added_list"
+	cur_tag=$(current_build_tag)
+	idx=0
+	while [ "$idx" -lt "$fcnt" ]; do
+		local dst rel
+		dst=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].dst')
+		rel="${dst#/}"
+		if [ -e "${SR}/${rel}" ] || [ -L "${SR}/${rel}" ]; then
+			printf '%s\n' "$rel" >> "$exist_list"
+		else
+			printf '%s\n' "$dst" >> "$added_list"
+		fi
+		idx=$((idx + 1))
+	done
+
+	local bak_tar="${BACKUP_DIR}/${id}.tar.gz"
+	rm -f "$bak_tar" "${bak_tar}.tmp"
+	if [ -s "$exist_list" ]; then
+		tar -czf "${bak_tar}.tmp" -C "${SR:-/}" -T "$exist_list" 2>/dev/null \
+			&& mv -f "${bak_tar}.tmp" "$bak_tar" \
+			|| { rm -f "${bak_tar}.tmp"; jq -cn '{ok:false,error:"创建回滚备份失败"}'; exit 1; }
+	fi
+
+	# Record pending transaction before mutating live root
+	local added_json
+	added_json=$(jq -Rsc 'split("\n") | map(select(length>0))' "$added_list")
+	jq -cn --arg id "$id" --arg build_tag "$cur_tag" --argjson started_at "$(date +%s)" --argjson added "$added_json" \
+		'{id:$id,build_tag:$build_tag,started_at:$started_at,added:$added}' > "${PENDING_FILE}.tmp" \
+		&& mv -f "${PENDING_FILE}.tmp" "$PENDING_FILE"
+
+	local rec_files="${stage}/rec_files.jsonl"
+	: > "$rec_files"
+	idx=0
+	while [ "$idx" -lt "$fcnt" ]; do
+		local dst mode st_file full_dst dst_dir existed=false post_sha
+		dst=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].dst')
+		mode=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].mode // "0644"')
+		st_file="${stage}/f_${idx}"
+		full_dst="${SR}${dst}"
+		[ -e "$full_dst" ] && existed=true
+		dst_dir="${full_dst%/*}"
+		if ! mkdir -p "$dst_dir" 2>/dev/null || ! cp "$st_file" "${full_dst}.zfxnew.$$" || ! chmod "$mode" "${full_dst}.zfxnew.$$" || ! mv -f "${full_dst}.zfxnew.$$" "$full_dst"; then
+			rm -f "${full_dst}.zfxnew.$$"
+			# Rollback immediately
+			[ -f "$bak_tar" ] && tar -xzf "$bak_tar" -C "${SR:-/}" 2>/dev/null || true
+			while IFS= read -r adst; do [ -n "$adst" ] && rm -f "${SR}${adst}" 2>/dev/null || true; done < "$added_list"
+			rm -f "$PENDING_FILE" "$bak_tar"
+			append_audit "apply" "$id" false "write_failed" "写入文件失败已自动回滚"
+			jq -cn --arg err "写入目标文件失败，已自动回滚: ${dst}" '{ok:false,error:$err}'
+			exit 1
+		fi
+		post_sha=$(file_sha256 "$full_dst")
+		jq -cn --arg dst "$dst" --arg post_sha256 "$post_sha" --argjson existed "$existed" \
+			'{dst:$dst,post_sha256:$post_sha256,existed:$existed}' >> "$rec_files"
+		idx=$((idx + 1))
+	done
+
+	local title sev reboot_req reload_json files_rec_json
+	title=$(printf '%s' "$pjson" | jq -r '.title // ""')
+	sev=$(printf '%s' "$pjson" | jq -r '.severity // "optional"')
+	reboot_req=$(printf '%s' "$pjson" | jq -r '.reboot_required // false')
+	reload_json=$(printf '%s' "$pjson" | jq -c '.reload_services // []')
+	files_rec_json=$(jq -sc '.' "$rec_files")
+
+	jq -cn --arg id "$id" --arg title "$title" --arg severity "$sev" --arg build_tag "$cur_tag" \
+		--argjson applied_at "$(date +%s)" --argjson reboot_required "$reboot_req" \
+		--argjson reload_services "$reload_json" --argjson files "$files_rec_json" \
+		'{id:$id,title:$title,severity:$severity,build_tag:$build_tag,applied_at:$applied_at,
+		  reboot_required:$reboot_required,verified:false,reload_services:$reload_services,files:$files}' \
+		> "${APPLIED_DIR}/${id}.json.tmp" && mv -f "${APPLIED_DIR}/${id}.json.tmp" "${APPLIED_DIR}/${id}.json"
+
+	rm -f "$PENDING_FILE"
+	append_audit "apply" "$id" true "applied" "已原子应用 ${fcnt} 个文件"
+	refresh_dash_cache_if_manifest
+
+	if [ "$reboot_req" = "true" ]; then
+		jq -cn --arg id "$id" --arg build_tag "$cur_tag" --argjson created_at "$(date +%s)" \
+			'{id:$id,build_tag:$build_tag,created_at:$created_at}' > "${REBOOT_WATCH_FILE}.tmp" \
+			&& mv -f "${REBOOT_WATCH_FILE}.tmp" "$REBOOT_WATCH_FILE"
+		jq -cn --arg id "$id" --argjson files "$fcnt" \
+			'{ok:true,id:$id,files_applied:$files,reboot_required:true,watch_deferred:true,message:"补丁已应用，请重启路由器以完成生效与开机后 90 秒健康验证"}'
+		exit 0
+	fi
+
+	local svcs
+	svcs=$(printf '%s' "$reload_json" | jq -r '.[]' 2>/dev/null || true)
+	reload_services_list "$svcs"
+
+	if [ "${ZWRT_FIX_WATCH_SYNC:-0}" = "1" ]; then
+		cmd_watch "$id" >/dev/null 2>&1 || true
+	else
+		( cmd_watch "$id" ) </dev/null >/dev/null 2>&1 &
+	fi
+
+	jq -cn --arg id "$id" --argjson files "$fcnt" \
+		'{ok:true,id:$id,files_applied:$files,reboot_required:false,watch_started:true,message:"补丁已原子应用并启动 90 秒 LuCI 健康看门狗"}'
+)
+
+cmd_undo() {
+	local id="" force=0 reason="manual_undo"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--force) force=1 ;;
+			--reason) shift; reason="${1:-manual_undo}" ;;
+			*) [ -n "$id" ] || id="$1" ;;
+		esac
+		shift
+	done
+	valid_patch_id "$id" || { jq -cn '{ok:false,error:"补丁 ID 格式非法"}'; return 1; }
+	local st_file="${APPLIED_DIR}/${id}.json"
+	[ -f "$st_file" ] || { jq -cn '{ok:false,error:"未找到该补丁的应用记录"}'; return 1; }
+
+	# Tamper guard: verify live SHA-256 matches post_sha256 unless --force
+	if [ "$force" = "0" ]; then
+		local tmp_c="${TMP_DIR}/.zfx-conf.$$"
+		: > "$tmp_c"
+		local fcnt idx=0
+		fcnt=$(jq '.files | length' "$st_file")
+		while [ "$idx" -lt "$fcnt" ]; do
+			local dst post_sha live_sha=""
+			dst=$(jq -r --argjson i "$idx" '.files[$i].dst' "$st_file")
+			post_sha=$(jq -r --argjson i "$idx" '.files[$i].post_sha256' "$st_file")
+			if [ -f "${SR}${dst}" ]; then
+				live_sha=$(file_sha256 "${SR}${dst}")
+			fi
+			if [ "$live_sha" != "$post_sha" ]; then
+				printf '%s\n' "$dst" >> "$tmp_c"
+			fi
+			idx=$((idx + 1))
+		done
+		if [ -s "$tmp_c" ]; then
+			local c_json
+			c_json=$(jq -Rsc 'split("\n") | map(select(length>0))' "$tmp_c")
+			rm -f "$tmp_c"
+			jq -cn --argjson conflicts "$c_json" \
+				'{ok:false,error:"目标文件在补丁应用后已被其他补丁或热更新修改，已拦截静默撤销；如需强制覆盖请勾选强制撤销",conflicts:$conflicts}'
+			return 1
+		fi
+		rm -f "$tmp_c"
+	fi
+
+	# Remove newly created files
+	jq -r '.files[] | select(.existed == false) | .dst' "$st_file" 2>/dev/null | while IFS= read -r dst; do
+		[ -n "$dst" ] && rm -f "${SR}${dst}" 2>/dev/null || true
+	done
+
+	local bak_tar="${BACKUP_DIR}/${id}.tar.gz"
+	if [ -f "$bak_tar" ]; then
+		tar -xzf "$bak_tar" -C "${SR:-/}" 2>/dev/null || { jq -cn '{ok:false,error:"解压原文件备份失败"}'; return 1; }
+	fi
+
+	local svcs
+	svcs=$(jq -r '(.reload_services // [])[]' "$st_file" 2>/dev/null || true)
+	rm -f "$st_file" "$bak_tar"
+	if [ -f "$REBOOT_WATCH_FILE" ] && [ "$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)" = "$id" ]; then
+		rm -f "$REBOOT_WATCH_FILE"
+	fi
+
+	reload_services_list "$svcs"
+	append_audit "undo" "$id" true "$reason" "已撤销补丁并恢复原始文件"
+	refresh_dash_cache_if_manifest
+
+	jq -cn --arg id "$id" --arg reason "$reason" --argjson forced "$( [ "$force" = "1" ] && echo true || echo false )" \
+		'{ok:true,id:$id,reason:$reason,forced:$forced,message:"已撤销补丁并恢复原始文件"}'
+}
+
+cmd_boot() {
+	local cur_tag mismatch=0 old_tag=""
+	cur_tag=$(current_build_tag)
+
+	# Step 1: Detect cross-sysupgrade build_tag mismatch across applied/, pending.json, reboot-watch.json
+	if [ -n "$cur_tag" ]; then
+		for f in "${APPLIED_DIR}"/*.json "$PENDING_FILE" "$REBOOT_WATCH_FILE"; do
+			[ -f "$f" ] || continue
+			local ftag
+			ftag=$(jq -r '.build_tag // ""' "$f" 2>/dev/null || true)
+			if [ -n "$ftag" ] && [ "$ftag" != "$cur_tag" ]; then
+				mismatch=1
+				old_tag="$ftag"
+				break
+			fi
+		done
+	fi
+
+	if [ "$mismatch" = "1" ]; then
+		rm -rf "${APPLIED_DIR}"/* "${BACKUP_DIR}"/* "$PENDING_FILE" "$REBOOT_WATCH_FILE" 2>/dev/null || true
+		mkdir -p "$APPLIED_DIR" "$BACKUP_DIR" 2>/dev/null || true
+		append_audit "sysupgrade_state_reset" "system" true "build_tag_changed" "固件版本由 ${old_tag} 变更至 ${cur_tag}，已清空旧补丁与备份状态"
+		refresh_dash_cache_if_manifest
+		jq -cn --arg old_tag "$old_tag" --arg new_tag "$cur_tag" \
+			'{ok:true,reset:true,reason:"sysupgrade_state_reset",old_tag:$old_tag,new_tag:$new_tag}'
+		return 0
+	fi
+
+	# Step 2: Same-firmware power-loss recovery for unfinished pending.json
+	local recovered=""
+	if [ -f "$PENDING_FILE" ]; then
+		local pid bak_tar
+		pid=$(jq -r '.id // ""' "$PENDING_FILE" 2>/dev/null || true)
+		if valid_patch_id "$pid"; then
+			jq -r '(.added // [])[]' "$PENDING_FILE" 2>/dev/null | while IFS= read -r adst; do
+				[ -n "$adst" ] && rm -f "${SR}${adst}" 2>/dev/null || true
+			done
+			bak_tar="${BACKUP_DIR}/${pid}.tar.gz"
+			[ -f "$bak_tar" ] && tar -xzf "$bak_tar" -C "${SR:-/}" 2>/dev/null || true
+			rm -f "$bak_tar" "${APPLIED_DIR}/${pid}.json"
+			recovered="$pid"
+			append_audit "boot_auto_rollback" "$pid" true "power_loss_recovery" "检测到上次写入中断，开机已自动回滚"
+		fi
+		rm -f "$PENDING_FILE"
+		refresh_dash_cache_if_manifest
+	fi
+
+	# Step 3: Post-reboot 90s LuCI health watchdog for reboot_required patches
+	local watched=""
+	if [ -f "$REBOOT_WATCH_FILE" ]; then
+		local wid
+		wid=$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)
+		if valid_patch_id "$wid"; then
+			watched="$wid"
+			if [ "${ZWRT_FIX_WATCH_SYNC:-0}" = "1" ]; then
+				cmd_watch "$wid" >/dev/null 2>&1 || true
+			else
+				( cmd_watch "$wid" ) </dev/null >/dev/null 2>&1 &
+			fi
+		else
+			rm -f "$REBOOT_WATCH_FILE"
+		fi
+	fi
+
+	jq -cn --arg build_tag "$cur_tag" --arg recovered_pending "$recovered" --arg watched_id "$watched" \
+		'{ok:true,reset:false,build_tag:$build_tag,recovered_pending:$recovered_pending,watched_id:$watched_id}'
+}
+
+cmd_audit() {
+	local lim="${1:-50}"
+	case "$lim" in ''|*[!0-9]*|0) lim=50 ;; esac
+	[ "$lim" -gt 100 ] && lim=100
+	if [ ! -s "$AUDIT_FILE" ]; then
+		jq -cn '{ok:true,entries:[]}'
+		return 0
+	fi
+	tail -n "$lim" "$AUDIT_FILE" | jq -sc '{ok:true,entries:(reverse)}'
+}
+
+cmd_service_audit() {
+	local tmp_s="${TMP_DIR}/.zfx-svc.$$"
+	: > "$tmp_s"
+	for svc in uhttpd rpcd dnsmasq firewall fm350d zwrt-fancontrol zwrt-behav zwrt-pbr; do
+		local inst=false run=false
+		if [ -x "${SR}/etc/init.d/${svc}" ]; then
+			inst=true
+			if [ -z "$SR" ]; then
+				if [ "$svc" = "firewall" ]; then
+					command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1 && run=true
+				elif pidof "$svc" >/dev/null 2>&1 || "/etc/init.d/${svc}" running >/dev/null 2>&1; then
+					run=true
+				fi
+			fi
+		fi
+		jq -cn --arg name "$svc" --argjson installed "$inst" --argjson running "$run" \
+			'{name:$name,installed:$installed,running:$running}' >> "$tmp_s"
+	done
+	jq -sc '{ok:true,services:.}' "$tmp_s"
+	rm -f "$tmp_s"
+}
+
+cmd_service_restart() {
+	local svc="${1:-}"
+	valid_service "$svc" || { jq -cn '{ok:false,error:"不在白名单内的服务禁止重启"}'; return 1; }
+	if [ -z "$SR" ] && [ -x "/etc/init.d/${svc}" ]; then
+		"/etc/init.d/${svc}" restart >/dev/null 2>&1 || true
+	fi
+	append_audit "service_restart" "$svc" true "manual" "已重启服务 ${svc}"
+	jq -cn --arg service "$svc" '{ok:true,service:$service,message:("已触发重启服务：" + $service)}'
+}
+
+cmd_heal() {
+	local act="${1:-}"
+	case "$act" in
+		luci_cache)
+			rm -f "${SR}/tmp/luci-indexcache"* 2>/dev/null || true
+			rm -rf "${SR}/tmp/luci-modulecache" 2>/dev/null || true
+			if [ -z "$SR" ]; then
+				[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
+				probe_luci_health || { [ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1 || true; }
+			fi
+			append_audit "heal" "luci_cache" true "ok" "已清理 LuCI 索引与模块缓存并重载 rpcd"
+			jq -cn '{ok:true,action:"luci_cache",message:"已清理 LuCI 缓存并安全重载 rpcd"}'
+			;;
+		net_flush)
+			if [ -z "$SR" ]; then
+				command -v conntrack >/dev/null 2>&1 && conntrack -F >/dev/null 2>&1 || true
+				[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+			fi
+			append_audit "heal" "net_flush" true "ok" "已刷新连接跟踪/流表与 dnsmasq 缓存"
+			jq -cn '{ok:true,action:"net_flush",message:"已刷新连接流表并重载 dnsmasq DNS 缓存"}'
+			;;
+		ntp_sync)
+			local before after
+			before=$(date +%s)
+			if [ -z "$SR" ]; then
+				if command -v ntpd >/dev/null 2>&1; then
+					ntpd -n -q -p ntp.aliyun.com -p pool.ntp.org >/dev/null 2>&1 || true
+				elif [ -x /etc/init.d/sysntpd ]; then
+					/etc/init.d/sysntpd restart >/dev/null 2>&1 || true
+				fi
+			fi
+			after=$(date +%s)
+			append_audit "heal" "ntp_sync" true "ok" "已执行 NTP 立即校时"
+			jq -cn --argjson before "$before" --argjson after "$after" \
+				'{ok:true,action:"ntp_sync",before:$before,after:$after,message:"已完成 NTP 校时"}'
+			;;
+		space_clean)
+			local before_kb after_kb
+			before_kb=$(free_overlay_kb)
+			if [ -z "$SR" ] && command -v apk >/dev/null 2>&1; then
+				apk cache clean >/dev/null 2>&1 || true
+			fi
+			rm -rf "${SR}/tmp/opkg-lists" "${SR}/tmp/zwrt-hot."* "${SR}/tmp/zwrt-fix-stage."* 2>/dev/null || true
+			after_kb=$(free_overlay_kb)
+			append_audit "heal" "space_clean" true "ok" "已清理包缓存与临时目录"
+			jq -cn --argjson before_kb "$before_kb" --argjson after_kb "$after_kb" \
+				'{ok:true,action:"space_clean",before_kb:$before_kb,after_kb:$after_kb,message:"已清理软件包与临时缓存"}'
+			;;
+		service_audit)
+			local out
+			out=$(cmd_service_audit)
+			append_audit "heal" "service_audit" true "ok" "已执行关键服务健康巡检"
+			printf '%s\n' "$out"
+			;;
+		*)
+			jq -cn '{ok:false,error:"不支持的自愈工具项"}'
+			return 1
+			;;
+	esac
+}
+
+cmd_set_config() {
+	local repo="" branch="" use_m="1" auto_c="1"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--repo) shift; repo="${1:-}" ;;
+			--branch) shift; branch="${1:-}" ;;
+			--use-mirror) shift; use_m="${1:-1}" ;;
+			--auto-check) shift; auto_c="${1:-1}" ;;
+		esac
+		shift
+	done
+	valid_repo "$repo" || { jq -cn '{ok:false,error:"仓库格式无效（需为 owner/repo）"}'; return 1; }
+	valid_branch "$branch" || { jq -cn '{ok:false,error:"分支名称无效"}'; return 1; }
+	[ "$use_m" = "0" ] || use_m="1"
+	[ "$auto_c" = "0" ] || auto_c="1"
+
+	if [ -z "$SR" ] && command -v uci >/dev/null 2>&1; then
+		uci -q set "${CONF_PKG}.main=main"
+		uci -q set "${CONF_PKG}.main.repo=${repo}"
+		uci -q set "${CONF_PKG}.main.branch=${branch}"
+		uci -q set "${CONF_PKG}.main.use_mirror=${use_m}"
+		uci -q set "${CONF_PKG}.main.auto_check=${auto_c}"
+		uci -q commit "$CONF_PKG"
+	else
+		mkdir -p "${SR}/etc/config" 2>/dev/null || true
+		cat > "${SR}/etc/config/${CONF_PKG}" <<EOF
+config main 'main'
+	option repo '${repo}'
+	option branch '${branch}'
+	option use_mirror '${use_m}'
+	option auto_check '${auto_c}'
+EOF
+	fi
+	cmd_sync_cron >/dev/null 2>&1 || true
+	append_audit "set_config" "config" true "updated" "更新补丁源配置 ${repo}@${branch}"
+	jq -cn --arg repo "$repo" --arg branch "$branch" \
+		--argjson use_mirror "$( [ "$use_m" = "1" ] && echo true || echo false )" \
+		--argjson auto_check "$( [ "$auto_c" = "1" ] && echo true || echo false )" \
+		'{ok:true,repo:$repo,branch:$branch,use_mirror:$use_mirror,auto_check:$auto_check}'
+}
+
+cmd_sync_cron() {
+	local cron_file="${SR}/etc/crontabs/root" auto_en
+	auto_en=$(cfg_get auto_check 1)
+	mkdir -p "$(dirname "$cron_file")" 2>/dev/null || true
+	touch "$cron_file"
+	grep -v '/usr/sbin/zwrt-fix check --cache' "$cron_file" 2>/dev/null > "${cron_file}.tmp" || : > "${cron_file}.tmp"
+	if [ "$auto_en" = "1" ]; then
+		printf '45 4 * * * /usr/sbin/zwrt-fix check --cache >/dev/null 2>&1\n' >> "${cron_file}.tmp"
+	fi
+	mv -f "${cron_file}.tmp" "$cron_file"
+	[ -z "$SR" ] && [ -x /etc/init.d/cron ] && /etc/init.d/cron reload >/dev/null 2>&1 || true
+	jq -cn --argjson auto_check "$( [ "$auto_en" = "1" ] && echo true || echo false )" '{ok:true,auto_check:$auto_check}'
+}
+
+main() {
+	[ $# -ge 1 ] || { echo "usage: zwrt-fix <cmd> [args]" >&2; exit 2; }
+	local cmd="$1"; shift
+	case "$cmd" in
+		status)          cmd_status ;;
+		check)           cmd_check "$@" ;;
+		preflight)       cmd_preflight "$@" ;;
+		apply)           cmd_apply "$@" ;;
+		undo)            cmd_undo "$@" ;;
+		boot)            cmd_boot ;;
+		watch)           cmd_watch "$@" ;;
+		audit)           cmd_audit "$@" ;;
+		heal)            cmd_heal "$@" ;;
+		service-audit)   cmd_service_audit ;;
+		service-restart) cmd_service_restart "$@" ;;
+		set-config)      cmd_set_config "$@" ;;
+		sync-cron)       cmd_sync_cron ;;
+		*)               jq -cn --arg c "$cmd" '{ok:false,error:("未知命令: " + $c)}'; exit 2 ;;
+	esac
+}
+
+main "$@"

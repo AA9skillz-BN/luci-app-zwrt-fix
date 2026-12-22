@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+"""Unit and contract tests for luci-app-zwrt-fix v1.0.0."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+UCODE = shutil.which("ucode")
+UCODE_LIB = os.environ.get("UCODE_LIB", "")
+
+
+def write_lf(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
+    return path
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def make_env(tmp: Path) -> tuple[Path, Path, dict[str, str]]:
+    sr = tmp / "sysroot"
+    bin_dir = tmp / "bin"
+    sr.mkdir(parents=True, exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (sr / "etc/config").mkdir(parents=True, exist_ok=True)
+    (sr / "etc/zwrt-fix").mkdir(parents=True, exist_ok=True)
+    (sr / "tmp/sysinfo").mkdir(parents=True, exist_ok=True)
+    (sr / "usr/sbin").mkdir(parents=True, exist_ok=True)
+    (sr / "www/luci-static/resources").mkdir(parents=True, exist_ok=True)
+
+    write_lf(sr / "etc/ap3000m-build.tag", "AP3000M-immortalwrt-master-20261222-repack-abc\n")
+    write_lf(sr / "tmp/sysinfo/board_name", "airpi,ap3000m\n")
+    write_lf(
+        sr / "etc/config/zwrt_fix",
+        "config main 'main'\n"
+        "\toption repo 'AA9skillz-BN/OpenWRT-CI'\n"
+        "\toption branch 'main'\n"
+        "\toption use_mirror '1'\n"
+        "\toption auto_check '1'\n",
+    )
+
+    env = os.environ.copy()
+    env["ZWRT_FIX_ROOT"] = str(sr)
+    env["ZWRT_FIX_CACHE"] = str(sr / "tmp/zwrt-fix-cache.json")
+    env["ZWRT_FIX_WATCH_INTERVAL"] = "0"
+    env["ZWRT_FIX_WATCH_SYNC"] = "1"
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+    return sr, bin_dir, env
+
+
+class ZwrtFixContractTests(unittest.TestCase):
+    def test_package_contracts_and_makefile_install_harness(self):
+        mk = (REPO / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("PKG_NAME:=luci-app-zwrt-fix", mk)
+        self.assertIn("PKG_VERSION:=1.0.0", mk)
+        self.assertIn("PKGARCH:=all", mk)
+        self.assertNotIn("$$f", mk)
+
+        keep = (REPO / "root/lib/upgrade/keep.d/luci-app-zwrt-fix").read_text(encoding="utf-8")
+        keep_lines = [ln.strip() for ln in keep.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        self.assertEqual(sorted(keep_lines), ["/etc/config/zwrt_fix", "/etc/zwrt-fix/audit.jsonl"])
+
+        menu = json.loads((REPO / "root/usr/share/luci/menu.d/luci-app-zwrt-fix.json").read_text(encoding="utf-8"))
+        self.assertIn("admin/system/zwrt-fix", menu)
+        self.assertEqual(menu["admin/system/zwrt-fix"]["order"], 72)
+
+        acl = json.loads((REPO / "root/usr/share/rpcd/acl.d/luci-app-zwrt-fix.json").read_text(encoding="utf-8"))
+        self.assertIn("luci-app-zwrt-fix", acl)
+        self.assertIn("luci.zwrt_fix", acl["luci-app-zwrt-fix"]["read"]["ubus"])
+        self.assertIn("luci.zwrt_fix", acl["luci-app-zwrt-fix"]["write"]["ubus"])
+
+        init_txt = (REPO / "root/etc/init.d/zwrt-fix").read_text(encoding="utf-8")
+        self.assertIn("START=96", init_txt)
+
+        uc = (REPO / "root/usr/share/rpcd/ucode/zwrt-fix.uc").read_text(encoding="utf-8")
+        self.assertNotIn("/\\x00/", uc)
+        self.assertNotIn("(?:", uc)
+
+        for sh_rel in ("root/usr/sbin/zwrt-fix", "root/etc/init.d/zwrt-fix", "root/etc/uci-defaults/99-zwrt-fix"):
+            res = subprocess.run(["sh", "-n", str(REPO / sh_rel)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"{sh_rel}: {res.stderr}")
+
+        node = shutil.which("node")
+        if node:
+            res = subprocess.run(
+                [node, "--check", str(REPO / "htdocs/luci-static/resources/view/zwrt-fix/overview.js")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            inc = t / "inc"
+            inc.mkdir()
+            write_lf(t / "rules.mk", "")
+            write_lf(
+                inc / "package.mk",
+                "INSTALL_DIR:=install -d -m0755\n"
+                "INSTALL_BIN:=install -m0755\n"
+                "INSTALL_DATA:=install -m0644\n"
+                "INSTALL_CONF:=install -m0600\n"
+                "BuildPackage=\n",
+            )
+            write_lf(
+                t / "run.mk",
+                f"TOPDIR:={t}\nINCLUDE_DIR:={inc}\nDEST:={t}/stage\n"
+                f"include {REPO}/Makefile\n"
+                "all:\n\t$(call Package/luci-app-zwrt-fix/install,$(DEST))\n",
+            )
+            res = subprocess.run(["make", "-f", str(t / "run.mk"), "all"], cwd=str(REPO), capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+            stage = t / "stage"
+            expected = {
+                "www/luci-static/resources/view/zwrt-fix/overview.js": False,
+                "www/luci-static/resources/view/zwrt-fix/overview.css": False,
+                "usr/sbin/zwrt-fix": True,
+                "etc/init.d/zwrt-fix": True,
+                "etc/uci-defaults/99-zwrt-fix": True,
+                "usr/share/luci/menu.d/luci-app-zwrt-fix.json": False,
+                "usr/share/rpcd/acl.d/luci-app-zwrt-fix.json": False,
+                "usr/share/rpcd/ucode/zwrt-fix.uc": False,
+                "etc/config/zwrt_fix": False,
+                "lib/upgrade/keep.d/luci-app-zwrt-fix": False,
+            }
+            for rel, should_exec in expected.items():
+                p = stage / rel
+                self.assertTrue(p.is_file(), f"Missing installed file: {rel}")
+                is_exec = bool(p.stat().st_mode & 0o111)
+                self.assertEqual(is_exec, should_exec, f"Exec bit mismatch for {rel}")
+
+
+class ZwrtFixEngineTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_manifest_trust_boundary_and_eligibility(self):
+        sr, bin_dir, env = make_env(self.tmp)
+        payload_ok = b"#!/bin/sh\necho patched\n"
+        payload_sha = sha256_bytes(payload_ok)
+        payload_file = self.tmp / "patch_ok.sh"
+        payload_file.write_bytes(payload_ok)
+
+        manifest = {
+            "schema": 1,
+            "updated_at": "2026-12-22T00:00:00Z",
+            "patches": [
+                {
+                    "id": "fix-20261222-crit",
+                    "title": "关键安全修补",
+                    "summary": "修复演示脚本",
+                    "severity": "critical",
+                    "models": ["ap3000m"],
+                    "min_build": "20261201",
+                    "max_build": "20261231",
+                    "reboot_required": False,
+                    "reload_services": ["rpcd"],
+                    "files": [
+                        {
+                            "src": "Patches/files/fix-20261222-crit/demo.sh",
+                            "dst": "/usr/sbin/zwrt-demo-tool",
+                            "mode": "0755",
+                            "sha256": payload_sha,
+                        }
+                    ],
+                },
+                {
+                    "id": "fix-20261222-other-model",
+                    "title": "其他机型补丁",
+                    "summary": "仅限 tr3000",
+                    "severity": "recommended",
+                    "models": ["tr3000"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [],
+                },
+                {
+                    "id": "fix-20261222-unbounded",
+                    "title": "无版本边界补丁",
+                    "summary": "全版本可用",
+                    "severity": "optional",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [
+                        {
+                            "src": "Patches/files/fix-20261222-unbounded/demo.sh",
+                            "dst": "/usr/sbin/zwrt-unbounded",
+                            "mode": "0755",
+                            "sha256": payload_sha,
+                        }
+                    ],
+                },
+                {
+                    "id": "fix-20261222-badsha",
+                    "title": "坏哈希测试",
+                    "summary": "验证 SHA-256 拒绝",
+                    "severity": "optional",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [
+                        {
+                            "src": "Patches/files/fix-20261222-badsha/demo.sh",
+                            "dst": "/usr/sbin/zwrt-badsha",
+                            "mode": "0755",
+                            "sha256": "0" * 64,
+                        }
+                    ],
+                },
+            ],
+        }
+        manifest_path = write_lf(self.tmp / "manifest.json", json.dumps(manifest))
+        url_log = self.tmp / "curl_urls.log"
+
+        mock_curl = write_lf(
+            bin_dir / "curl",
+            f"""#!/bin/sh
+dest="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift; dest="$1" ;;
+    http*) url="$1" ;;
+  esac
+  shift
+done
+printf '%s\\n' "$url" >> "{url_log.as_posix()}"
+case "$url" in
+  *raw.githubusercontent.com*/Patches/manifest.json*)
+    if [ -n "$dest" ]; then cp "{manifest_path.as_posix()}" "$dest"; else cat "{manifest_path.as_posix()}"; fi
+    exit 0 ;;
+  *api.github.com*/contents/Patches/manifest.json*)
+    # Test fallback or direct raw acceptance (Accept: raw)
+    if [ -n "$dest" ]; then cp "{manifest_path.as_posix()}" "$dest"; else cat "{manifest_path.as_posix()}"; fi
+    exit 0 ;;
+  *Patches/files/*)
+    cp "{payload_file.as_posix()}" "$dest"
+    exit 0 ;;
+  http://127.0.0.1*)
+    exit 0 ;;
+  *) exit 1 ;;
+esac
+""",
+        )
+        mock_curl.chmod(0o755)
+        mock_ubus = write_lf(bin_dir / "ubus", "#!/bin/sh\necho '{\"model\":\"AP3000M\"}'\n")
+        mock_ubus.chmod(0o755)
+
+        cli = str(REPO / "root/usr/sbin/zwrt-fix")
+        chk = json.loads(subprocess.check_output(["sh", cli, "check", "--cache"], env=env, text=True))
+        self.assertTrue(chk["ok"])
+        by_id = {p["id"]: p for p in chk["patches"]}
+        self.assertTrue(by_id["fix-20261222-crit"]["eligible"])
+        self.assertFalse(by_id["fix-20261222-other-model"]["eligible"])
+        self.assertTrue(by_id["fix-20261222-unbounded"]["eligible"])
+
+        # Assert manifest.json was NEVER fetched via any mirror
+        urls = url_log.read_text(encoding="utf-8").splitlines()
+        manifest_urls = [u for u in urls if "manifest.json" in u]
+        self.assertTrue(manifest_urls, "manifest.json should have been fetched")
+        for u in manifest_urls:
+            self.assertTrue(
+                u.startswith("https://api.github.com/") or u.startswith("https://raw.githubusercontent.com/"),
+                f"Manifest fetched via untrusted URL: {u}",
+            )
+
+        # Assert cache file written for zwrt-dash
+        cache_data = json.loads(Path(env["ZWRT_FIX_CACHE"]).read_text(encoding="utf-8"))
+        self.assertEqual(cache_data["critical_count"], 1)
+        self.assertGreaterEqual(cache_data["pending_count"], 2)
+
+        # Verify SHA-256 mismatch is rejected even if payload downloaded via mirror
+        bad_res = subprocess.run(["sh", cli, "apply", "fix-20261222-badsha"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("SHA-256", json.loads(bad_res.stdout)["error"])
+        self.assertFalse((sr / "usr/sbin/zwrt-badsha").exists())
+
+        # Verify payload URL WAS accelerated via mirror when use_mirror=1
+        payload_urls = [u for u in url_log.read_text(encoding="utf-8").splitlines() if "Patches/files/" in u]
+        self.assertTrue(any("ghfast.top" in u or "gh-proxy" in u or "ghproxy" in u for u in payload_urls))
+
+        # Test YY.MM.DD parsing with preview- prefix
+        write_lf(sr / "etc/ap3000m-build.tag", "preview-AP3000M-26.12.22\n")
+        chk2 = json.loads(subprocess.check_output(["sh", cli, "check"], env=env, text=True))
+        by_id2 = {p["id"]: p for p in chk2["patches"]}
+        self.assertTrue(by_id2["fix-20261222-crit"]["eligible"])
+
+        # Test fail-closed when build tag is missing/unparseable on bounded patch
+        write_lf(sr / "etc/ap3000m-build.tag", "custom-dev-snapshot\n")
+        chk3 = json.loads(subprocess.check_output(["sh", cli, "check"], env=env, text=True))
+        by_id3 = {p["id"]: p for p in chk3["patches"]}
+        self.assertFalse(by_id3["fix-20261222-crit"]["eligible"])
+        self.assertTrue(by_id3["fix-20261222-unbounded"]["eligible"])
+
+    def test_security_rejections_and_atomic_lifecycle(self):
+        sr, bin_dir, env = make_env(self.tmp)
+        orig_file = write_lf(sr / "usr/sbin/zwrt-target", "#!/bin/sh\necho v1\n")
+        orig_file.chmod(0o755)
+
+        good_sh = b"#!/bin/sh\necho v2\n"
+        bad_sh = b"#!/bin/sh\nif [ 1 = 1 ; then\n"
+        bad_json = b"{broken json"
+
+        f_good = self.tmp / "good.sh"
+        f_good.write_bytes(good_sh)
+        f_badsh = self.tmp / "bad.sh"
+        f_badsh.write_bytes(bad_sh)
+        f_badjson = self.tmp / "bad.json"
+        f_badjson.write_bytes(bad_json)
+
+        manifest = {
+            "schema": 1,
+            "updated_at": "2026-12-22T00:00:00Z",
+            "patches": [
+                {
+                    "id": "fix-good-01",
+                    "title": "正常补丁",
+                    "summary": "更新目标脚本并新增辅助文件",
+                    "severity": "recommended",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": ["rpcd"],
+                    "files": [
+                        {"src": "Patches/files/good.sh", "dst": "/usr/sbin/zwrt-target", "mode": "0755", "sha256": sha256_bytes(good_sh)},
+                        {"src": "Patches/files/good.sh", "dst": "/usr/sbin/zwrt-added", "mode": "0755", "sha256": sha256_bytes(good_sh)},
+                    ],
+                },
+                {
+                    "id": "fix-bad-dst-shadow",
+                    "title": "非法路径 shadow",
+                    "summary": "应被拦截",
+                    "severity": "optional",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [
+                        {"src": "Patches/files/good.sh", "dst": "/etc/shadow", "mode": "0600", "sha256": sha256_bytes(good_sh)},
+                    ],
+                },
+                {
+                    "id": "fix-bad-dst-config",
+                    "title": "非法路径 uci config",
+                    "summary": "应被拦截",
+                    "severity": "optional",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [
+                        {"src": "Patches/files/good.sh", "dst": "/etc/config/network", "mode": "0600", "sha256": sha256_bytes(good_sh)},
+                    ],
+                },
+                {
+                    "id": "fix-bad-dst-trav",
+                    "title": "路径穿越",
+                    "summary": "应被拦截",
+                    "severity": "optional",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [
+                        {"src": "Patches/files/good.sh", "dst": "/usr/sbin/../../etc/passwd", "mode": "0644", "sha256": sha256_bytes(good_sh)},
+                    ],
+                },
+                {
+                    "id": "fix-bad-svc",
+                    "title": "非法服务重载",
+                    "summary": "应被拦截",
+                    "severity": "optional",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": ["dropbear"],
+                    "files": [
+                        {"src": "Patches/files/good.sh", "dst": "/usr/sbin/zwrt-target", "mode": "0755", "sha256": sha256_bytes(good_sh)},
+                    ],
+                },
+                {
+                    "id": "fix-bad-sh",
+                    "title": "坏 sh 语法",
+                    "summary": "应被拦截",
+                    "severity": "optional",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [
+                        {"src": "Patches/files/bad.sh", "dst": "/usr/sbin/zwrt-target", "mode": "0755", "sha256": sha256_bytes(bad_sh)},
+                    ],
+                },
+                {
+                    "id": "fix-bad-json",
+                    "title": "坏 json 语法",
+                    "summary": "应被拦截",
+                    "severity": "optional",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [
+                        {"src": "Patches/files/bad.json", "dst": "/usr/share/zwrt-test.json", "mode": "0644", "sha256": sha256_bytes(bad_json)},
+                    ],
+                },
+            ],
+        }
+        manifest_path = write_lf(self.tmp / "manifest.json", json.dumps(manifest))
+        mock_curl = write_lf(
+            bin_dir / "curl",
+            f"""#!/bin/sh
+dest="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift; dest="$1" ;;
+    http*) url="$1" ;;
+  esac
+  shift
+done
+case "$url" in
+  *Patches/manifest.json*) if [ -n "$dest" ]; then cp "{manifest_path.as_posix()}" "$dest"; else cat "{manifest_path.as_posix()}"; fi; exit 0 ;;
+  *Patches/files/good.sh*) cp "{f_good.as_posix()}" "$dest"; exit 0 ;;
+  *Patches/files/bad.sh*) cp "{f_badsh.as_posix()}" "$dest"; exit 0 ;;
+  *Patches/files/bad.json*) cp "{f_badjson.as_posix()}" "$dest"; exit 0 ;;
+  http://127.0.0.1*) exit 0 ;;
+  *) exit 1 ;;
+esac
+""",
+        )
+        mock_curl.chmod(0o755)
+        mock_ubus = write_lf(bin_dir / "ubus", "#!/bin/sh\necho '{\"ok\":true}'\n")
+        mock_ubus.chmod(0o755)
+
+        cli = str(REPO / "root/usr/sbin/zwrt-fix")
+        for bad_id in ("fix-bad-dst-shadow", "fix-bad-dst-config", "fix-bad-dst-trav", "fix-bad-svc", "fix-bad-sh", "fix-bad-json"):
+            res = subprocess.run(["sh", cli, "apply", bad_id], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, f"{bad_id} should have failed")
+            self.assertFalse(json.loads(res.stdout)["ok"], f"{bad_id} ok should be false")
+        # Original file untouched
+        self.assertEqual(orig_file.read_text(encoding="utf-8"), "#!/bin/sh\necho v1\n")
+
+        # Preflight + Apply + Audit
+        pf = json.loads(subprocess.check_output(["sh", cli, "preflight", "fix-good-01"], env=env, text=True))
+        self.assertTrue(pf["ok"])
+        self.assertEqual(len(pf["files"]), 2)
+
+        ap = json.loads(subprocess.check_output(["sh", cli, "apply", "fix-good-01"], env=env, text=True))
+        self.assertTrue(ap["ok"])
+        self.assertEqual(orig_file.read_text(encoding="utf-8"), "#!/bin/sh\necho v2\n")
+        self.assertTrue((sr / "usr/sbin/zwrt-added").is_file())
+
+        # Tamper guard: externally modify target file (e.g. zwrt-store hot-update) -> undo without --force must fail
+        write_lf(orig_file, "#!/bin/sh\necho modified_by_store\n")
+        undo_blocked = subprocess.run(["sh", cli, "undo", "fix-good-01"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(undo_blocked.returncode, 0)
+        ub_data = json.loads(undo_blocked.stdout)
+        self.assertFalse(ub_data["ok"])
+        self.assertIn("/usr/sbin/zwrt-target", ub_data.get("conflicts", []))
+        self.assertIn("modified_by_store", orig_file.read_text(encoding="utf-8"))
+
+        # Undo with --force succeeds, restores v1, removes added file
+        undo_force = json.loads(subprocess.check_output(["sh", cli, "undo", "fix-good-01", "--force"], env=env, text=True))
+        self.assertTrue(undo_force["ok"])
+        self.assertEqual(orig_file.read_text(encoding="utf-8"), "#!/bin/sh\necho v1\n")
+        self.assertFalse((sr / "usr/sbin/zwrt-added").exists())
+
+        aud = json.loads(subprocess.check_output(["sh", cli, "audit", "20"], env=env, text=True))
+        self.assertTrue(aud["ok"])
+        actions = [e["action"] for e in aud["entries"]]
+        self.assertIn("apply", actions)
+        self.assertIn("undo", actions)
+
+    def test_boot_sysupgrade_reset_powerloss_and_reboot_watchdog(self):
+        sr, bin_dir, env = make_env(self.tmp)
+        cli = str(REPO / "root/usr/sbin/zwrt-fix")
+
+        # (a) Cross-sysupgrade state reset: build_tag changed -> purge stale state, DO NOT touch new firmware file
+        target = write_lf(sr / "usr/sbin/zwrt-fw-file", "NEW_FW_CONTENT\n")
+        stale_dir = sr / "etc/zwrt-fix"
+        (stale_dir / "applied").mkdir(parents=True, exist_ok=True)
+        (stale_dir / "backups").mkdir(parents=True, exist_ok=True)
+        # Create stale backup containing OLD_FW_CONTENT
+        old_tmp = self.tmp / "old_tree"
+        write_lf(old_tmp / "usr/sbin/zwrt-fw-file", "OLD_FW_CONTENT\n")
+        with tarfile.open(stale_dir / "backups/fix-old.tar.gz", "w:gz") as tf:
+            tf.add(old_tmp / "usr/sbin/zwrt-fw-file", arcname="usr/sbin/zwrt-fw-file")
+        write_lf(stale_dir / "applied/fix-old.json", json.dumps({"id": "fix-old", "build_tag": "AP3000M-20261201"}))
+        write_lf(stale_dir / "pending.json", json.dumps({"id": "fix-old", "build_tag": "AP3000M-20261201"}))
+        write_lf(stale_dir / "reboot-watch.json", json.dumps({"id": "fix-old", "build_tag": "AP3000M-20261201"}))
+
+        boot_sys = json.loads(subprocess.check_output(["sh", cli, "boot"], env=env, text=True))
+        self.assertTrue(boot_sys["ok"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "NEW_FW_CONTENT\n")
+        self.assertFalse((stale_dir / "applied/fix-old.json").exists())
+        self.assertFalse((stale_dir / "backups/fix-old.tar.gz").exists())
+        self.assertFalse((stale_dir / "pending.json").exists())
+        self.assertFalse((stale_dir / "reboot-watch.json").exists())
+        aud = json.loads(subprocess.check_output(["sh", cli, "audit", "10"], env=env, text=True))
+        self.assertTrue(any(e["action"] == "sysupgrade_state_reset" for e in aud["entries"]))
+
+        # (b) Same-firmware power-loss rollback
+        write_lf(target, "CORRUPTED_PARTIAL\n")
+        with tarfile.open(stale_dir / "backups/fix-pwr.tar.gz", "w:gz") as tf:
+            tf.add(old_tmp / "usr/sbin/zwrt-fw-file", arcname="usr/sbin/zwrt-fw-file")
+        write_lf(
+            stale_dir / "pending.json",
+            json.dumps({
+                "id": "fix-pwr",
+                "build_tag": "AP3000M-immortalwrt-master-20261222-repack-abc",
+                "added": [],
+            }),
+        )
+        boot_pwr = json.loads(subprocess.check_output(["sh", cli, "boot"], env=env, text=True))
+        self.assertTrue(boot_pwr["ok"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "OLD_FW_CONTENT\n")
+        self.assertFalse((stale_dir / "pending.json").exists())
+        aud2 = json.loads(subprocess.check_output(["sh", cli, "audit", "10"], env=env, text=True))
+        self.assertTrue(any(e["action"] == "boot_auto_rollback" for e in aud2["entries"]))
+
+        # (c) Reboot-required patch -> post-boot watchdog fail rollback & healthy verification
+        write_lf(target, "#!/bin/sh\necho before_reboot_patch\n")
+        rb_sh = b"#!/bin/sh\necho after_reboot_patch\n"
+        f_rb = self.tmp / "rb.sh"
+        f_rb.write_bytes(rb_sh)
+        manifest = {
+            "schema": 1,
+            "updated_at": "2026-12-22T00:00:00Z",
+            "patches": [
+                {
+                    "id": "fix-reboot-01",
+                    "title": "需重启补丁",
+                    "summary": "验证重启后看门狗",
+                    "severity": "critical",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": True,
+                    "reload_services": [],
+                    "files": [
+                        {"src": "Patches/files/rb.sh", "dst": "/usr/sbin/zwrt-fw-file", "mode": "0755", "sha256": sha256_bytes(rb_sh)}
+                    ],
+                }
+            ],
+        }
+        m_path = write_lf(self.tmp / "manifest_rb.json", json.dumps(manifest))
+        probe_flag = self.tmp / "probe_health"
+        probe_flag.write_text("fail\n", encoding="utf-8")
+
+        mock_curl = write_lf(
+            bin_dir / "curl",
+            f"""#!/bin/sh
+dest="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift; dest="$1" ;;
+    http*) url="$1" ;;
+  esac
+  shift
+done
+case "$url" in
+  *Patches/manifest.json*) if [ -n "$dest" ]; then cp "{m_path.as_posix()}" "$dest"; else cat "{m_path.as_posix()}"; fi; exit 0 ;;
+  *Patches/files/rb.sh*) cp "{f_rb.as_posix()}" "$dest"; exit 0 ;;
+  http://127.0.0.1*)
+    [ "$(cat "{probe_flag.as_posix()}" 2>/dev/null)" = "ok" ] && exit 0 || exit 1 ;;
+  *) exit 1 ;;
+esac
+""",
+        )
+        mock_curl.chmod(0o755)
+        mock_ubus = write_lf(bin_dir / "ubus", f'#!/bin/sh\n[ "$(cat "{probe_flag.as_posix()}" 2>/dev/null)" = "ok" ] && echo "{{}}" && exit 0 || exit 1\n')
+        mock_ubus.chmod(0o755)
+
+        ap = json.loads(subprocess.check_output(["sh", cli, "apply", "fix-reboot-01"], env=env, text=True))
+        self.assertTrue(ap["ok"])
+        self.assertTrue((stale_dir / "reboot-watch.json").is_file())
+
+        # Boot with failing probe -> auto rollback!
+        boot_fail = json.loads(subprocess.check_output(["sh", cli, "boot"], env=env, text=True))
+        self.assertTrue(boot_fail["ok"])
+        self.assertIn("before_reboot_patch", target.read_text(encoding="utf-8"))
+        self.assertFalse((stale_dir / "reboot-watch.json").exists())
+        aud3 = json.loads(subprocess.check_output(["sh", cli, "audit", "20"], env=env, text=True))
+        self.assertTrue(any(e.get("reason") == "watchdog_rollback" for e in aud3["entries"]))
+
+        # Re-apply and boot with healthy probe -> verified=true
+        probe_flag.write_text("ok\n", encoding="utf-8")
+        ap2 = json.loads(subprocess.check_output(["sh", cli, "apply", "fix-reboot-01"], env=env, text=True))
+        self.assertTrue(ap2["ok"])
+        boot_ok = json.loads(subprocess.check_output(["sh", cli, "boot"], env=env, text=True))
+        self.assertTrue(boot_ok["ok"])
+        self.assertIn("after_reboot_patch", target.read_text(encoding="utf-8"))
+        self.assertFalse((stale_dir / "reboot-watch.json").exists())
+        st_rec = json.loads((stale_dir / "applied/fix-reboot-01.json").read_text(encoding="utf-8"))
+        self.assertTrue(st_rec.get("verified"))
+
+    def test_offline_self_heal_and_service_audit(self):
+        sr, bin_dir, env = make_env(self.tmp)
+        write_lf(sr / "tmp/luci-indexcache.zh-cn.json", "{}")
+        (sr / "tmp/luci-modulecache").mkdir(parents=True, exist_ok=True)
+        cli = str(REPO / "root/usr/sbin/zwrt-fix")
+
+        for act in ("luci_cache", "net_flush", "ntp_sync", "space_clean", "service_audit"):
+            out = json.loads(subprocess.check_output(["sh", cli, "heal", act], env=env, text=True))
+            self.assertTrue(out["ok"], f"heal {act} failed: {out}")
+
+        self.assertFalse((sr / "tmp/luci-indexcache.zh-cn.json").exists())
+        bad_svc = subprocess.run(["sh", cli, "service-restart", "dropbear;id"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(bad_svc.returncode, 0)
+
+
+@unittest.skipUnless(UCODE, "ucode runtime required")
+class ZwrtFixRpcTests(unittest.TestCase):
+    def test_ucode_rpcd_contract(self):
+        source = (REPO / "root/usr/share/rpcd/ucode/zwrt-fix.uc").read_text(encoding="utf-8")
+        source = re.sub(r"^import .*?;$", "", source, flags=re.M)
+        harness = """
+let calls = [], mock_out = '{"ok":true}';
+function popen(cmd, mode) {
+    push(calls, cmd);
+    return { read: function() { return mock_out; }, close: function() { return 0; } };
+}
+function load_mod() {
+""" + source + """
+}
+let api = load_mod()['luci.zwrt_fix'];
+assert(api.status.call().ok == true);
+assert(api.apply.call({ args: { id: '../bad' } }).ok == false);
+assert(api.apply.call({ args: { id: 'fix-20261222-test' } }).ok == true);
+assert(api.undo.call({ args: { id: 'bad;id', force: false } }).ok == false);
+assert(api.undo.call({ args: { id: 'fix-20261222-test', force: true } }).ok == true);
+assert(api.heal.call({ args: { action: 'rm -rf /' } }).ok == false);
+assert(api.heal.call({ args: { action: 'luci_cache' } }).ok == true);
+assert(api.service_restart.call({ args: { service: 'dropbear' } }).ok == false);
+assert(api.service_restart.call({ args: { service: 'rpcd' } }).ok == true);
+assert(api.set_config.call({ args: { repo: 'bad repo;id', branch: 'main', use_mirror: true, auto_check: true } }).ok == false);
+assert(api.set_config.call({ args: { repo: 'AA9skillz-BN/OpenWRT-CI', branch: 'main', use_mirror: true, auto_check: true } }).ok == true);
+print('zwrt-fix rpc verified\\n');
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc = write_lf(Path(tmp) / "rpc.uc", harness)
+            args = [UCODE]
+            if UCODE_LIB:
+                args += ["-L", UCODE_LIB]
+            args.append(str(sc))
+            res = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("zwrt-fix rpc verified", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

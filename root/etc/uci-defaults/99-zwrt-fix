@@ -1,0 +1,5 @@
+#!/bin/sh
+
+[ -x /etc/init.d/zwrt-fix ] && /etc/init.d/zwrt-fix enable >/dev/null 2>&1 || true
+[ -x /usr/sbin/zwrt-fix ] && /usr/sbin/zwrt-fix sync-cron >/dev/null 2>&1 || true
+exit 0

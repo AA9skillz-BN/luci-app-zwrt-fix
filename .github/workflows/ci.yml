@@ -1,0 +1,35 @@
+name: ZWRT Fix CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools and build real ucode
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq cmake build-essential libjson-c-dev
+          git clone --depth 1 https://github.com/jow-/ucode.git /tmp/ucode-src
+          cmake -S /tmp/ucode-src -B /tmp/ucode-build \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DFSLIB=ON -DMATHLIB=ON -DUCI_SUPPORT=OFF -DUBUS_SUPPORT=OFF \
+            -DULOOP_SUPPORT=OFF -DNL80211_SUPPORT=OFF -DRTNL_SUPPORT=OFF \
+            -DRESOLV_SUPPORT=OFF -DSOCKET_SUPPORT=OFF -DSTRUCT_SUPPORT=OFF \
+            -DDIGEST_SUPPORT=OFF -DZLIB_SUPPORT=OFF -DLOG_SUPPORT=OFF
+          cmake --build /tmp/ucode-build -j"$(nproc)"
+          sudo cmake --install /tmp/ucode-build
+          sudo ldconfig
+
+      - name: Compile ucode RPCD script
+        run: ucode -c -o /dev/null root/usr/share/rpcd/ucode/zwrt-fix.uc
+
+      - name: Run unit and contract tests
+        env:
+          UCODE_LIB: /usr/local/lib/ucode
+        run: python3 -m unittest discover -s tests -v
