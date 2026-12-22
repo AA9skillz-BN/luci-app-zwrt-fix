@@ -63,4 +63,16 @@ define Package/luci-app-zwrt-fix/install
 	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/luci-app-zwrt-fix $(1)/lib/upgrade/keep.d/luci-app-zwrt-fix
 endef
 
+define Package/luci-app-zwrt-fix/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+if [ -x /etc/uci-defaults/99-zwrt-fix ]; then
+	/etc/uci-defaults/99-zwrt-fix >/dev/null 2>&1 || true
+fi
+rm -f /tmp/luci-indexcache* 2>/dev/null || true
+rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
+[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
+exit 0
+endef
+
 $(eval $(call BuildPackage,luci-app-zwrt-fix))

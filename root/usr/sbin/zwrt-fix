@@ -57,14 +57,43 @@ current_build_tag() {
 parse_build_date() {
 	local tag="$1" d=""
 	[ -n "$tag" ] || return 0
-	# Prefer 8-digit YYYYMMDD
-	d=$(printf '%s' "$tag" | sed -nE 's/.*(20[0-9]{6}).*/\1/p' | head -n 1)
+	# Prefer FIRST valid 8-digit YYYYMMDD token bounded by non-digits (avoids greedy trailing match)
+	d=$(printf '%s' "$tag" | awk '{
+		s = $0
+		while (match(s, /20[0-9][0-9][0-9][0-9][0-9][0-9]/)) {
+			pre = (RSTART > 1) ? substr(s, RSTART - 1, 1) : ""
+			post = substr(s, RSTART + 8, 1)
+			tok = substr(s, RSTART, 8)
+			mm = substr(tok, 5, 2) + 0
+			dd = substr(tok, 7, 2) + 0
+			if (pre !~ /[0-9]/ && post !~ /[0-9]/ && mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+				print tok
+				exit
+			}
+			s = substr(s, RSTART + 1)
+		}
+	}')
 	if [ -n "$d" ]; then
 		printf '%s' "$d"
 		return 0
 	fi
 	# Fallback YY.MM.DD -> 20YYMMDD
-	d=$(printf '%s' "$tag" | sed -nE 's/.*(^|[^0-9])([0-9]{2})\.([0-9]{2})\.([0-9]{2})([^0-9]|$).*/20\2\3\4/p' | head -n 1)
+	d=$(printf '%s' "$tag" | awk '{
+		s = $0
+		while (match(s, /[0-9][0-9]\.[0-9][0-9]\.[0-9][0-9]/)) {
+			pre = (RSTART > 1) ? substr(s, RSTART - 1, 1) : ""
+			post = substr(s, RSTART + 8, 1)
+			tok = substr(s, RSTART, 8)
+			yy = substr(tok, 1, 2)
+			mm = substr(tok, 4, 2) + 0
+			dd = substr(tok, 7, 2) + 0
+			if (pre !~ /[0-9]/ && post !~ /[0-9]/ && mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+				printf "20%s%02d%02d\n", yy, mm, dd
+				exit
+			}
+			s = substr(s, RSTART + 1)
+		}
+	}')
 	printf '%s' "$d"
 }
 
@@ -90,9 +119,11 @@ current_model() {
 }
 
 free_overlay_kb() {
-	local target="${SR:-/}"
+	local target="${SR:-/}" v=""
 	[ -d "${SR}/overlay" ] && target="${SR}/overlay"
-	df -Pk "$target" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0
+	v=$(df -Pk "$target" 2>/dev/null | awk 'NR==2 {print $4}' 2>/dev/null || true)
+	case "$v" in ''|*[!0-9]*) v=0 ;; esac
+	printf '%s' "$v"
 }
 
 valid_patch_id() {
@@ -147,7 +178,7 @@ valid_src() {
 valid_dst() {
 	local dst="${1:-}"
 	case "$dst" in
-		""|*".."*|*[!A-Za-z0-9/._+-]*) return 1 ;;
+		""|*/|*".."*|*[!A-Za-z0-9/._+-]*) return 1 ;;
 	esac
 	case "$dst" in
 		/etc/config/*|/etc/passwd|/etc/shadow|/etc/dropbear/*) return 1 ;;
@@ -257,9 +288,10 @@ ensure_manifest() {
 }
 
 # Payload files MAY use domestic mirrors when use_mirror=1, ALWAYS verified against authoritative sha256.
+# On any mirror download error OR SHA-256 mismatch (e.g. stale/HTML mirror page), automatically falls back to next mirror and official GitHub.
 download_payload() {
 	local src="$1" dest="$2" want_sha="$3"
-	local repo branch use_m raw_url m url ok=0 actual
+	local repo branch use_m raw_url m url actual saw_bad_sha=0
 	repo=$(cfg_get repo "AA9skillz-BN/OpenWRT-CI")
 	branch=$(cfg_get branch "main")
 	use_m=$(cfg_get use_mirror "1")
@@ -271,27 +303,28 @@ download_payload() {
 			case "$m" in */) url="${m}${raw_url}" ;; *) url="${m}/${raw_url}" ;; esac
 			rm -f "$dest"
 			if curl -fsSL --connect-timeout 5 --max-time 25 --max-filesize "$MAX_PAYLOAD_BYTES" -o "$dest" "$url" >/dev/null 2>&1 && [ -f "$dest" ]; then
-				ok=1
-				break
+				actual=$(file_sha256 "$dest")
+				if [ "$actual" = "$want_sha" ]; then
+					return 0
+				fi
+				saw_bad_sha=1
+				rm -f "$dest"
 			fi
 		done
 	fi
-	if [ "$ok" = "0" ]; then
-		rm -f "$dest"
-		if curl -fsSL --connect-timeout 5 --max-time 25 --max-filesize "$MAX_PAYLOAD_BYTES" -o "$dest" "$raw_url" >/dev/null 2>&1 && [ -f "$dest" ]; then
-			ok=1
+
+	rm -f "$dest"
+	if curl -fsSL --connect-timeout 5 --max-time 25 --max-filesize "$MAX_PAYLOAD_BYTES" -o "$dest" "$raw_url" >/dev/null 2>&1 && [ -f "$dest" ]; then
+		actual=$(file_sha256 "$dest")
+		if [ "$actual" = "$want_sha" ]; then
+			return 0
 		fi
-	fi
-	if [ "$ok" = "0" ]; then
+		saw_bad_sha=1
 		rm -f "$dest"
-		return 2
 	fi
-	actual=$(file_sha256 "$dest")
-	if [ "$actual" != "$want_sha" ]; then
-		rm -f "$dest"
-		return 3
-	fi
-	return 0
+
+	[ "$saw_bad_sha" = "1" ] && return 3
+	return 2
 }
 
 annotate_manifest_json() {
@@ -497,22 +530,40 @@ cmd_preflight() {
 }
 
 reload_services_list() {
-	local svcs="$1" svc
+	local svcs="$1" svc deferred=""
 	rm -f "${SR}/tmp/luci-indexcache"* 2>/dev/null || true
 	rm -rf "${SR}/tmp/luci-modulecache" 2>/dev/null || true
 	[ -z "$SR" ] || return 0
 	for svc in $svcs; do
 		valid_service "$svc" || continue
-		[ -x "/etc/init.d/${svc}" ] && "/etc/init.d/${svc}" reload >/dev/null 2>&1 || true
+		case "$svc" in
+			rpcd|uhttpd)
+				deferred="${deferred:+$deferred }$svc" ;;
+			*)
+				[ -x "/etc/init.d/${svc}" ] && "/etc/init.d/${svc}" reload >/dev/null 2>&1 || true ;;
+		esac
 	done
+	if [ -n "$deferred" ]; then
+		(
+			sleep 2
+			for s in $deferred; do
+				[ -x "/etc/init.d/${s}" ] && "/etc/init.d/${s}" reload >/dev/null 2>&1 || true
+			done
+		) </dev/null >/dev/null 2>&1 9>&- &
+	fi
 }
 
 probe_luci_health() {
-	local port=""
+	local http_port="" https_port=""
 	if [ -z "$SR" ] && command -v uci >/dev/null 2>&1; then
-		port=$(uci -q get uhttpd.main.listen_http 2>/dev/null | tr ' ' '\n' | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+		http_port=$(uci -q get uhttpd.main.listen_http 2>/dev/null | tr ' ' '\n' | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+		https_port=$(uci -q get uhttpd.main.listen_https 2>/dev/null | tr ' ' '\n' | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
 	fi
-	curl -fsS -o /dev/null --connect-timeout 2 --max-time 3 "http://127.0.0.1:${port:-80}/" >/dev/null 2>&1 || return 1
+	if [ -n "$http_port" ] || [ -z "$https_port" ]; then
+		curl -fsS -o /dev/null --connect-timeout 2 --max-time 3 "http://127.0.0.1:${http_port:-80}/" >/dev/null 2>&1 || return 1
+	else
+		curl -kfsS -o /dev/null --connect-timeout 2 --max-time 3 "https://127.0.0.1:${https_port}/" >/dev/null 2>&1 || return 1
+	fi
 	if command -v ubus >/dev/null 2>&1; then
 		ubus call system board >/dev/null 2>&1 || return 1
 	fi
@@ -559,6 +610,11 @@ cmd_watch() {
 		fi
 		step=$((step + 1))
 	done
+	# Clear stale reboot-watch marker on inconclusive timeout so next reboot does not loop
+	if [ -f "$REBOOT_WATCH_FILE" ] && [ "$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)" = "$id" ]; then
+		rm -f "$REBOOT_WATCH_FILE"
+	fi
+	append_audit "watchdog_timeout" "$id" false "inconclusive" "90 秒看门狗未形成连续通过或连续失败判定，已退出"
 	return 0
 }
 
@@ -607,10 +663,12 @@ cmd_apply() (
 		sha=$(printf '%s' "$pjson" | jq -r --argjson i "$idx" '.files[$i].sha256')
 		st_file="${stage}/f_${idx}"
 		download_payload "$src" "$st_file" "$sha" || dl_rc=$?
-		if [ "$dl_rc" -eq 2 ]; then
-			jq -cn --arg err "下载补丁载荷失败: ${src}" '{ok:false,error:$err}'; exit 1
-		elif [ "$dl_rc" -eq 3 ]; then
-			jq -cn --arg err "SHA-256 校验失败，已拒绝写入: ${dst}" '{ok:false,error:$err}'; exit 1
+		if [ "$dl_rc" -ne 0 ]; then
+			case "$dl_rc" in
+				3) jq -cn --arg err "SHA-256 校验失败，已拒绝写入: ${dst}" '{ok:false,error:$err}' ;;
+				*) jq -cn --arg err "下载补丁载荷失败: ${src}" '{ok:false,error:$err}' ;;
+			esac
+			exit 1
 		fi
 		if ! check_syntax "$st_file" "$dst"; then
 			jq -cn --arg err "语法预检失败，已拒绝写入: ${dst}" '{ok:false,error:$err}'; exit 1
@@ -709,28 +767,34 @@ cmd_apply() (
 	reload_services_list "$svcs"
 
 	if [ "${ZWRT_FIX_WATCH_SYNC:-0}" = "1" ]; then
+		exec 9>&- 2>/dev/null || true
 		cmd_watch "$id" >/dev/null 2>&1 || true
 	else
-		( cmd_watch "$id" ) </dev/null >/dev/null 2>&1 &
+		( cmd_watch "$id" ) </dev/null >/dev/null 2>&1 9>&- &
 	fi
 
 	jq -cn --arg id "$id" --argjson files "$fcnt" \
 		'{ok:true,id:$id,files_applied:$files,reboot_required:false,watch_started:true,message:"补丁已原子应用并启动 90 秒 LuCI 健康看门狗"}'
 )
 
-cmd_undo() {
-	local id="" force=0 reason="manual_undo"
+cmd_undo() (
+	local id="" force=0 reason="manual_undo" locked=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			--force) force=1 ;;
+			--locked) locked=1 ;;
 			--reason) shift; reason="${1:-manual_undo}" ;;
 			*) [ -n "$id" ] || id="$1" ;;
 		esac
 		shift
 	done
-	valid_patch_id "$id" || { jq -cn '{ok:false,error:"补丁 ID 格式非法"}'; return 1; }
+	valid_patch_id "$id" || { jq -cn '{ok:false,error:"补丁 ID 格式非法"}'; exit 1; }
+	if [ "$locked" = "0" ] && command -v flock >/dev/null 2>&1; then
+		exec 9>"$LOCK_FILE"
+		flock -n 9 || { jq -cn '{ok:false,error:"另一个补丁事务正在进行，请稍候"}'; exit 1; }
+	fi
 	local st_file="${APPLIED_DIR}/${id}.json"
-	[ -f "$st_file" ] || { jq -cn '{ok:false,error:"未找到该补丁的应用记录"}'; return 1; }
+	[ -f "$st_file" ] || { jq -cn '{ok:false,error:"未找到该补丁的应用记录"}'; exit 1; }
 
 	# Tamper guard: verify live SHA-256 matches post_sha256 unless --force
 	if [ "$force" = "0" ]; then
@@ -756,7 +820,7 @@ cmd_undo() {
 			rm -f "$tmp_c"
 			jq -cn --argjson conflicts "$c_json" \
 				'{ok:false,error:"目标文件在补丁应用后已被其他补丁或热更新修改，已拦截静默撤销；如需强制覆盖请勾选强制撤销",conflicts:$conflicts}'
-			return 1
+			exit 1
 		fi
 		rm -f "$tmp_c"
 	fi
@@ -768,7 +832,7 @@ cmd_undo() {
 
 	local bak_tar="${BACKUP_DIR}/${id}.tar.gz"
 	if [ -f "$bak_tar" ]; then
-		tar -xzf "$bak_tar" -C "${SR:-/}" 2>/dev/null || { jq -cn '{ok:false,error:"解压原文件备份失败"}'; return 1; }
+		tar -xzf "$bak_tar" -C "${SR:-/}" 2>/dev/null || { jq -cn '{ok:false,error:"解压原文件备份失败"}'; exit 1; }
 	fi
 
 	local svcs
@@ -784,7 +848,7 @@ cmd_undo() {
 
 	jq -cn --arg id "$id" --arg reason "$reason" --argjson forced "$( [ "$force" = "1" ] && echo true || echo false )" \
 		'{ok:true,id:$id,reason:$reason,forced:$forced,message:"已撤销补丁并恢复原始文件"}'
-}
+)
 
 cmd_boot() {
 	local cur_tag mismatch=0 old_tag=""
@@ -869,19 +933,31 @@ cmd_service_audit() {
 	local tmp_s="${TMP_DIR}/.zfx-svc.$$"
 	: > "$tmp_s"
 	for svc in uhttpd rpcd dnsmasq firewall fm350d zwrt-fancontrol zwrt-behav zwrt-pbr; do
-		local inst=false run=false
+		local inst=false run=false mode="daemon"
+		case "$svc" in
+			zwrt-behav|zwrt-pbr) mode="oneshot" ;;
+		esac
 		if [ -x "${SR}/etc/init.d/${svc}" ]; then
 			inst=true
 			if [ -z "$SR" ]; then
-				if [ "$svc" = "firewall" ]; then
-					command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1 && run=true
-				elif pidof "$svc" >/dev/null 2>&1 || "/etc/init.d/${svc}" running >/dev/null 2>&1; then
-					run=true
-				fi
+				case "$svc" in
+					firewall)
+						command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1 && run=true ;;
+					zwrt-behav)
+						(command -v nft >/dev/null 2>&1 && nft list table inet zwrt_behav >/dev/null 2>&1) \
+							|| [ "$(uci -q get zwrt_behav.main.enabled 2>/dev/null || echo 0)" = "1" ] && run=true ;;
+					zwrt-pbr)
+						(command -v nft >/dev/null 2>&1 && nft list table inet zwrt_pbr >/dev/null 2>&1) \
+							|| [ "$(uci -q get zwrt_pbr.main.enabled 2>/dev/null || echo 0)" = "1" ] && run=true ;;
+					*)
+						if pidof "$svc" >/dev/null 2>&1 || "/etc/init.d/${svc}" running >/dev/null 2>&1; then
+							run=true
+						fi ;;
+				esac
 			fi
 		fi
-		jq -cn --arg name "$svc" --argjson installed "$inst" --argjson running "$run" \
-			'{name:$name,installed:$installed,running:$running}' >> "$tmp_s"
+		jq -cn --arg name "$svc" --arg mode "$mode" --argjson installed "$inst" --argjson running "$run" \
+			'{name:$name,mode:$mode,installed:$installed,running:$running}' >> "$tmp_s"
 	done
 	jq -sc '{ok:true,services:.}' "$tmp_s"
 	rm -f "$tmp_s"
@@ -904,11 +980,15 @@ cmd_heal() {
 			rm -f "${SR}/tmp/luci-indexcache"* 2>/dev/null || true
 			rm -rf "${SR}/tmp/luci-modulecache" 2>/dev/null || true
 			if [ -z "$SR" ]; then
-				[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
-				probe_luci_health || { [ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1 || true; }
+				(
+					sleep 2
+					[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
+					sleep 1
+					probe_luci_health || { [ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1 || true; }
+				) </dev/null >/dev/null 2>&1 9>&- &
 			fi
-			append_audit "heal" "luci_cache" true "ok" "已清理 LuCI 索引与模块缓存并重载 rpcd"
-			jq -cn '{ok:true,action:"luci_cache",message:"已清理 LuCI 缓存并安全重载 rpcd"}'
+			append_audit "heal" "luci_cache" true "ok" "已清理 LuCI 索引与模块缓存并计划重载 rpcd"
+			jq -cn '{ok:true,action:"luci_cache",message:"已清理 LuCI 缓存并将于 2 秒后安全重载 rpcd"}'
 			;;
 		net_flush)
 			if [ -z "$SR" ]; then
@@ -923,7 +1003,11 @@ cmd_heal() {
 			before=$(date +%s)
 			if [ -z "$SR" ]; then
 				if command -v ntpd >/dev/null 2>&1; then
-					ntpd -n -q -p ntp.aliyun.com -p pool.ntp.org >/dev/null 2>&1 || true
+					if command -v timeout >/dev/null 2>&1; then
+						timeout 10 ntpd -n -q -p ntp.aliyun.com -p pool.ntp.org >/dev/null 2>&1 || true
+					else
+						( ntpd -n -q -p ntp.aliyun.com -p pool.ntp.org >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
+					fi
 				elif [ -x /etc/init.d/sysntpd ]; then
 					/etc/init.d/sysntpd restart >/dev/null 2>&1 || true
 				fi

@@ -119,7 +119,11 @@ return view.extend({
 			var ac = document.getElementById('zfx-applied-cnt');
 			var pc = document.getElementById('zfx-pending-cnt');
 			if (ac) ac.textContent = String(self.st.applied_count || 0);
-			if (pc) pc.textContent = String(self.st.pending_count || 0);
+			if (pc) {
+				pc.textContent = String(self.st.pending_count || 0);
+				if (pc.parentNode && pc.parentNode.classList)
+					pc.parentNode.classList.toggle('zfx-pill-crit', (self.st.critical_count || 0) > 0);
+			}
 			self.renderTabContent();
 		});
 	},
@@ -380,9 +384,13 @@ return view.extend({
 		var svcRows = svcs.map(function(s) {
 			var stateBadge = !s.installed
 				? E('span', { 'class': 'zfx-badge zfx-sev-muted' }, '未安装')
-				: (s.running
-					? E('span', { 'class': 'zfx-badge zfx-sev-done' }, '运行中')
-					: E('span', { 'class': 'zfx-badge zfx-sev-crit' }, '未运行'));
+				: (s.mode === 'oneshot'
+					? (s.running
+						? E('span', { 'class': 'zfx-badge zfx-sev-done' }, '规则生效')
+						: E('span', { 'class': 'zfx-badge zfx-sev-opt' }, '按需待命'))
+					: (s.running
+						? E('span', { 'class': 'zfx-badge zfx-sev-done' }, '运行中')
+						: E('span', { 'class': 'zfx-badge zfx-sev-crit' }, '未运行')));
 			return E('tr', {}, [
 				E('td', {}, E('code', {}, s.name)),
 				E('td', {}, stateBadge),

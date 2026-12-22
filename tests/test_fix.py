@@ -638,6 +638,109 @@ esac
         bad_svc = subprocess.run(["sh", cli, "service-restart", "dropbear;id"], env=env, capture_output=True, text=True)
         self.assertNotEqual(bad_svc.returncode, 0)
 
+    def test_review_regressions_dark_tokens_mirror_fallback_date_and_oneshot(self):
+        # 1) Dark-mode safe theme CSS tokens (zero nonexistent --zwrt-* or bright white fallbacks)
+        css = (REPO / "htdocs/luci-static/resources/view/zwrt-fix/overview.css").read_text(encoding="utf-8")
+        self.assertNotIn("--zwrt-", css)
+        self.assertNotIn("rgba(255, 255, 255", css)
+        self.assertIn("var(--surface", css)
+        self.assertIn("var(--hairline", css)
+        self.assertIn("var(--brand", css)
+
+        # 2) Makefile includes postinst for runtime cache flush & rpcd reload
+        mk = (REPO / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("define Package/luci-app-zwrt-fix/postinst", mk)
+
+        # 3) parse_build_date does NOT greedily pick trailing non-date digits after real YYYYMMDD
+        sr, bin_dir, env = make_env(self.tmp)
+        write_lf(sr / "etc/ap3000m-build.tag", "AP3000M-20261222-build-20999999\n")
+        cli = str(REPO / "root/usr/sbin/zwrt-fix")
+        st = json.loads(subprocess.check_output(["sh", cli, "status"], env=env, text=True))
+        self.assertEqual(st["build_date"], "20261222")
+
+        # 4) Mirror returns HTTP 200 poisoned HTML (wrong SHA) -> falls back to official GitHub and succeeds!
+        good_sh = b"#!/bin/sh\necho authentic\n"
+        good_sha = sha256_bytes(good_sh)
+        f_good = self.tmp / "good_fb.sh"
+        f_good.write_bytes(good_sh)
+        f_poison = self.tmp / "poison.html"
+        f_poison.write_bytes(b"<html>mirror rate limited</html>\n")
+        manifest = {
+            "schema": 1,
+            "updated_at": "2026-12-22T00:00:00Z",
+            "patches": [
+                {
+                    "id": "fix-fallback-01",
+                    "title": "镜像回退测试",
+                    "summary": "验证镜像脏包回退直连",
+                    "severity": "recommended",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [
+                        {"src": "Patches/files/good.sh", "dst": "/usr/sbin/zwrt-fb-test", "mode": "0755", "sha256": good_sha}
+                    ],
+                },
+                {
+                    "id": "fix-trailing-slash",
+                    "title": "尾部斜杠拒绝",
+                    "summary": "拒绝目录路径",
+                    "severity": "optional",
+                    "models": ["all"],
+                    "min_build": "",
+                    "max_build": "",
+                    "reboot_required": False,
+                    "reload_services": [],
+                    "files": [
+                        {"src": "Patches/files/good.sh", "dst": "/usr/", "mode": "0755", "sha256": good_sha}
+                    ],
+                },
+            ],
+        }
+        m_path = write_lf(self.tmp / "manifest_fb.json", json.dumps(manifest))
+        write_lf(
+            bin_dir / "curl",
+            f"""#!/bin/sh
+dest="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift; dest="$1" ;;
+    http*) url="$1" ;;
+  esac
+  shift
+done
+case "$url" in
+  *Patches/manifest.json*) if [ -n "$dest" ]; then cp "{m_path.as_posix()}" "$dest"; else cat "{m_path.as_posix()}"; fi; exit 0 ;;
+  *ghfast.top*|*gh-proxy*|*ghproxy*) cp "{f_poison.as_posix()}" "$dest"; exit 0 ;;
+  https://raw.githubusercontent.com/*Patches/files/good.sh*) cp "{f_good.as_posix()}" "$dest"; exit 0 ;;
+  http://127.0.0.1*) exit 0 ;;
+  *) exit 1 ;;
+esac
+""",
+        ).chmod(0o755)
+        write_lf(bin_dir / "ubus", "#!/bin/sh\necho '{}'\n").chmod(0o755)
+
+        ap = json.loads(subprocess.check_output(["sh", cli, "apply", "fix-fallback-01"], env=env, text=True))
+        self.assertTrue(ap["ok"], ap)
+        self.assertIn("authentic", (sr / "usr/sbin/zwrt-fb-test").read_text(encoding="utf-8"))
+
+        # 5) Trailing slash dst rejected
+        ts_res = subprocess.run(["sh", cli, "apply", "fix-trailing-slash"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(ts_res.returncode, 0)
+
+        # 6) service_audit marks zero-resident zwrt-behav & zwrt-pbr as mode=oneshot
+        sa = json.loads(subprocess.check_output(["sh", cli, "service-audit"], env=env, text=True))
+        by_name = {s["name"]: s for s in sa["services"]}
+        self.assertEqual(by_name["zwrt-behav"].get("mode"), "oneshot")
+        self.assertEqual(by_name["zwrt-pbr"].get("mode"), "oneshot")
+
+        # 7) No FD 9 lock leak into background watchdog (`9>&-` present) & cmd_undo uses flock
+        cli_src = (REPO / "root/usr/sbin/zwrt-fix").read_text(encoding="utf-8")
+        self.assertIn("9>&-", cli_src)
+        self.assertIn("cmd_undo() (", cli_src)
+
 
 @unittest.skipUnless(UCODE, "ucode runtime required")
 class ZwrtFixRpcTests(unittest.TestCase):
