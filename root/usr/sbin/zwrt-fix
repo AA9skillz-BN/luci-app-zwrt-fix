@@ -688,11 +688,15 @@ cmd_watch() {
 			fail_streak=$((fail_streak + 1))
 			ok_streak=0
 			if [ "$fail_streak" -ge 3 ]; then
-				cmd_undo "$id" --force --reason watchdog_rollback >/dev/null 2>&1 || true
-				if [ -f "$REBOOT_WATCH_FILE" ] && [ "$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)" = "$id" ]; then
-					rm -f "$REBOOT_WATCH_FILE"
+				if cmd_undo "$id" --force --reason watchdog_rollback >/dev/null 2>&1; then
+					if [ -f "$REBOOT_WATCH_FILE" ] && [ "$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)" = "$id" ]; then
+						rm -f "$REBOOT_WATCH_FILE"
+					fi
+					write_watch_state "$id" "rolled_back" "$cur_step" 6 0 "$fail_streak" "$interval" "$start_ts" "false" "连续 3 次健康探测失败，已触发看门狗强制回滚" "$$"
+				else
+					append_audit "watchdog_rollback_failed" "$id" false "rollback_failed" "连续 3 次健康探测失败，但自动回滚失败，请手动核查"
+					write_watch_state "$id" "timeout" "$cur_step" 6 0 "$fail_streak" "$interval" "$start_ts" "false" "连续 3 次健康探测失败但自动回滚失败，请手动撤销或检查备份" "$$"
 				fi
-				write_watch_state "$id" "rolled_back" "$cur_step" 6 0 "$fail_streak" "$interval" "$start_ts" "false" "连续 3 次健康探测失败，已触发看门狗强制回滚" "$$"
 				if [ -z "$SR" ]; then
 					[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd restart >/dev/null 2>&1 || true
 					[ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1 || true
@@ -947,11 +951,15 @@ cmd_undo() (
 		rm -f "$REBOOT_WATCH_FILE"
 	fi
 	if [ "$reason" = "manual_undo" ] && [ -s "$WATCH_STATE_FILE" ] && [ "$(jq -r '.id // ""' "$WATCH_STATE_FILE" 2>/dev/null || true)" = "$id" ]; then
-		local old_wpid
+		local ws_undo_state old_wpid pcmd
+		ws_undo_state=$(jq -r '.state // ""' "$WATCH_STATE_FILE" 2>/dev/null || true)
 		old_wpid=$(jq -r '.pid // 0' "$WATCH_STATE_FILE" 2>/dev/null || echo 0)
 		case "$old_wpid" in ''|*[!0-9]*) old_wpid=0 ;; esac
-		if [ -z "$SR" ] && [ "$old_wpid" -gt 1 ]; then
-			kill "$old_wpid" 2>/dev/null || true
+		if [ -z "$SR" ] && [ "$ws_undo_state" = "probing" ] && [ "$old_wpid" -gt 1 ] && [ -r "/proc/${old_wpid}/cmdline" ]; then
+			pcmd=$(tr '\0' ' ' < "/proc/${old_wpid}/cmdline" 2>/dev/null || true)
+			case "$pcmd" in
+				*zwrt-fix*watch*) kill "$old_wpid" 2>/dev/null || true ;;
+			esac
 		fi
 		rm -f "$WATCH_STATE_FILE" 2>/dev/null || true
 	fi

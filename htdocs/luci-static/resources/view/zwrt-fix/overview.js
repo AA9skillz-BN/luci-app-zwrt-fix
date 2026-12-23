@@ -320,15 +320,20 @@ return view.extend({
 				var pc = document.getElementById('zfx-pending-cnt');
 				if (ac) ac.textContent = String(st.applied_count || 0);
 				if (pc) pc.textContent = String(st.pending_count || 0);
-				if (self.activeTab === 'patches') self.renderTabContent();
 				var curState = st.watchdog && st.watchdog.state;
-				if (curState !== 'probing') {
-					self.stopWatchPoll();
-					if (prevState === 'probing' && st.watchdog && st.watchdog.message) {
-						ui.addNotification(null, E('p', st.watchdog.message), curState === 'verified' ? 'info' : 'danger');
+				if (curState === 'probing') {
+					var wdHost = document.getElementById('zfx-wd-host');
+					if (wdHost) {
+						wdHost.innerHTML = '';
+						wdHost.appendChild(self.renderWatchdogCard());
 					}
-					self.refreshAll();
+					return;
 				}
+				self.stopWatchPoll();
+				if (prevState === 'probing' && st.watchdog && st.watchdog.message) {
+					ui.addNotification(null, E('p', st.watchdog.message), curState === 'verified' ? 'info' : 'danger');
+				}
+				self.refreshAll();
 			}).catch(function() {});
 		}, 3000);
 	},
@@ -433,12 +438,8 @@ return view.extend({
 		else host.appendChild(this.renderAuditTab());
 	},
 
-	renderPatchesTab: function() {
-		var self = this;
-		var st = this.st;
-		var patches = Array.isArray(st.patches) ? st.patches : [];
-
-		var vm = computeWatchdogViewModel(st);
+	renderWatchdogCard: function() {
+		var vm = computeWatchdogViewModel(this.st);
 		var ringHost = E('div', { 'class': 'zfx-wd-ring-host' });
 		ringHost.innerHTML = renderWatchdogRingSvg(vm);
 
@@ -447,7 +448,7 @@ return view.extend({
 			return E('span', { 'class': 'zfx-wd-step is-' + pState }, ico + label);
 		}
 
-		var watchCard = E('section', { 'class': 'zfx-card zfx-wd-card is-' + vm.state }, [
+		return E('section', { 'class': 'zfx-card zfx-wd-card is-' + vm.state }, [
 			E('div', { 'class': 'zfx-wd-layout' }, [
 				ringHost,
 				E('div', { 'class': 'zfx-wd-info' }, [
@@ -468,8 +469,14 @@ return view.extend({
 				])
 			])
 		]);
+	},
 
-		var banner = watchCard;
+	renderPatchesTab: function() {
+		var self = this;
+		var st = this.st;
+		var patches = Array.isArray(st.patches) ? st.patches : [];
+
+		var banner = E('div', { 'id': 'zfx-wd-host' }, [ this.renderWatchdogCard() ]);
 
 		var listNode;
 		if (!patches.length) {

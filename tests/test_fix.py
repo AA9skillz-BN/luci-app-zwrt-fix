@@ -869,6 +869,21 @@ esac
         st_stale = json.loads(subprocess.check_output(["sh", cli, "status"], env=env, text=True))
         self.assertEqual(st_stale["watchdog"]["state"], "timeout")
 
+        # 7) Final review fix (Critical #1): manual_undo must verify state=="probing" AND /proc/<pid>/cmdline before kill
+        cli_src = (REPO / "root/usr/sbin/zwrt-fix").read_text(encoding="utf-8")
+        self.assertIn('/proc/${old_wpid}/cmdline', cli_src)
+        self.assertIn('"$ws_undo_state" = "probing"', cli_src)
+        self.assertIn('*zwrt-fix*watch*)', cli_src)
+
+        # 8) Final review fix (Important #4): cmd_watch must NOT claim rolled_back when cmd_undo fails (e.g. corrupt backup tarball)
+        probe_flag.write_text("fail\n", encoding="utf-8")
+        # fix-w-ok is already applied from step #2; corrupt its backup tarball so cmd_undo fails during watchdog rollback
+        (sr / "etc/zwrt-fix/backups/fix-w-ok.tar.gz").write_bytes(b"NOT_A_VALID_TAR_GZ")
+        subprocess.run(["sh", cli, "watch", "fix-w-ok"], env=dict(env, ZWRT_FIX_WATCH_INTERVAL="0"), capture_output=True, text=True)
+        st_corrupt = json.loads(subprocess.check_output(["sh", cli, "status"], env=env, text=True))
+        self.assertNotEqual(st_corrupt["watchdog"]["state"], "rolled_back")
+        self.assertIn("回滚失败", st_corrupt["watchdog"]["message"])
+
     def test_v110_js_watchdog_ring_and_service_topology(self):
         node = shutil.which("node")
         if not node:
@@ -927,6 +942,10 @@ assert.strictEqual(topo.tiers[2].status, 'ok');
 assert.strictEqual(topo.tiers[2].items.length, 4);
 const tSvg = mod.renderServiceTopologySvg(topo);
 assert.ok(tSvg.includes('<svg') && tSvg.includes('overflow="hidden"') && tSvg.includes('✓') && tSvg.includes('✕'));
+
+// Final review fix (Important #2): probing poll updates dedicated #zfx-wd-host instead of recreating entire Patches tab
+assert.ok(src.includes('zfx-wd-host'), 'must use dedicated zfx-wd-host container for in-place watchdog updates');
+assert.ok(src.includes('renderWatchdogCard'), 'must separate watchdog card rendering from full tab rebuild');
 console.log('fix-viz-ok');
 """
         res = subprocess.run([node, "-e", script], capture_output=True, text=True)
