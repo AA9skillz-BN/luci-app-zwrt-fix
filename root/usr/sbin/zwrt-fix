@@ -13,6 +13,7 @@ REBOOT_WATCH_FILE="${STATE_DIR}/reboot-watch.json"
 AUDIT_FILE="${STATE_DIR}/audit.jsonl"
 TMP_DIR="${SR}/tmp"
 MANIFEST_CACHE="${TMP_DIR}/zwrt-fix-manifest.json"
+WATCH_STATE_FILE="${TMP_DIR}/zwrt-fix-watch.json"
 DASH_CACHE="${ZWRT_FIX_CACHE:-${TMP_DIR}/zwrt-fix-cache.json}"
 LOCK_FILE="${TMP_DIR}/zwrt-fix.lock"
 
@@ -399,6 +400,32 @@ refresh_dash_cache_if_manifest() {
 	fi
 }
 
+write_watch_state() {
+	local id="$1" st="$2" step="$3" maxs="$4" oks="$5" fails="$6" iv="$7" start_ts="$8" last_ok="$9"
+	shift 9
+	local msg="${1:-}" wpid="${2:-$$}" now_ts win_sec
+	now_ts=$(date +%s)
+	case "$wpid" in ''|*[!0-9]*) wpid=0 ;; esac
+	case "$iv" in ''|*[!0-9]*) iv=15 ;; esac
+	if [ "$iv" -gt 0 ]; then
+		win_sec=$((iv * maxs))
+	else
+		win_sec=90
+	fi
+	jq -cn --arg id "$id" --arg state "$st" --argjson pid "$wpid" \
+		--argjson step "$step" --argjson max_steps "$maxs" \
+		--argjson ok_streak "$oks" --argjson ok_target 2 \
+		--argjson fail_streak "$fails" --argjson fail_limit 3 \
+		--argjson interval_sec "$iv" --argjson window_sec "$win_sec" \
+		--argjson started_at "$start_ts" --argjson updated_at "$now_ts" \
+		--argjson last_probe_ok "$last_ok" --arg message "$msg" \
+		'{id:$id,state:$state,pid:$pid,step:$step,max_steps:$max_steps,
+		  ok_streak:$ok_streak,ok_target:$ok_target,fail_streak:$fail_streak,fail_limit:$fail_limit,
+		  interval_sec:$interval_sec,window_sec:$window_sec,started_at:$started_at,updated_at:$updated_at,
+		  last_probe_ok:$last_probe_ok,message:$message}' \
+		> "${WATCH_STATE_FILE}.tmp.$$" && mv -f "${WATCH_STATE_FILE}.tmp.$$" "$WATCH_STATE_FILE"
+}
+
 cmd_status() {
 	local repo branch use_m auto_c tag bdate model board applied_cnt=0 pending_cnt=0 crit_cnt=0 checked_at=0 rw_id=""
 	repo=$(cfg_get repo "AA9skillz-BN/OpenWRT-CI")
@@ -423,17 +450,70 @@ cmd_status() {
 		checked_at=$(jq -r '.checked_at // 0' "$DASH_CACHE" 2>/dev/null || echo 0)
 		case "$checked_at" in ''|*[!0-9]*) checked_at=0 ;; esac
 	fi
-	jq -cn --arg version "1.0.0" --arg repo "$repo" --arg branch "$branch" \
+	local now_ts watch_json=""
+	now_ts=$(date +%s)
+	if [ -s "$WATCH_STATE_FILE" ] && jq -e 'type == "object" and (.state | type == "string")' "$WATCH_STATE_FILE" >/dev/null 2>&1; then
+		local ws_state ws_id ws_pid ws_start ws_upd ws_iv ws_maxs use_ws=0
+		ws_state=$(jq -r '.state // "standby"' "$WATCH_STATE_FILE" 2>/dev/null || echo standby)
+		ws_id=$(jq -r '.id // ""' "$WATCH_STATE_FILE" 2>/dev/null || true)
+		ws_pid=$(jq -r '.pid // 0' "$WATCH_STATE_FILE" 2>/dev/null || echo 0)
+		ws_start=$(jq -r '.started_at // 0' "$WATCH_STATE_FILE" 2>/dev/null || echo 0)
+		ws_upd=$(jq -r '.updated_at // 0' "$WATCH_STATE_FILE" 2>/dev/null || echo 0)
+		ws_iv=$(jq -r '.interval_sec // 15' "$WATCH_STATE_FILE" 2>/dev/null || echo 15)
+		ws_maxs=$(jq -r '.max_steps // 6' "$WATCH_STATE_FILE" 2>/dev/null || echo 6)
+		case "$ws_pid" in ''|*[!0-9]*) ws_pid=0 ;; esac
+		case "$ws_start" in ''|*[!0-9]*) ws_start="$now_ts" ;; esac
+		case "$ws_upd" in ''|*[!0-9]*) ws_upd="$now_ts" ;; esac
+		case "$ws_iv" in ''|*[!0-9]*) ws_iv=15 ;; esac
+		case "$ws_maxs" in ''|*[!0-9]*) ws_maxs=6 ;; esac
+		if [ -z "$rw_id" ] || [ "$ws_state" = "probing" ] || [ "$ws_id" = "$rw_id" ]; then
+			use_ws=1
+		fi
+		if [ "$use_ws" = "1" ]; then
+			local elapsed=$((now_ts - ws_start)) age=$((now_ts - ws_upd)) win_sec=90 stale=0
+			[ "$elapsed" -lt 0 ] && elapsed=0
+			[ "$age" -lt 0 ] && age=0
+			if [ "$ws_iv" -gt 0 ]; then win_sec=$((ws_iv * ws_maxs)); fi
+			if [ "$ws_state" = "probing" ]; then
+				if [ "$age" -gt 180 ]; then
+					stale=1
+				elif [ -z "$SR" ] && [ "$ws_pid" -gt 1 ] && ! kill -0 "$ws_pid" 2>/dev/null; then
+					stale=1
+				fi
+			fi
+			if [ "$stale" = "1" ]; then
+				watch_json=$(jq -c --argjson now "$now_ts" --argjson el "$elapsed" --argjson win "$win_sec" \
+					'.state = "timeout" | .server_now = $now | .elapsed_sec = $el | .window_sec = $win | .message = "看门狗进程已结束或超时，已退出监控"' "$WATCH_STATE_FILE")
+			else
+				watch_json=$(jq -c --argjson now "$now_ts" --argjson el "$elapsed" --argjson win "$win_sec" \
+					'.server_now = $now | .elapsed_sec = $el | .window_sec = $win' "$WATCH_STATE_FILE")
+			fi
+		fi
+	fi
+	if [ -z "$watch_json" ]; then
+		if [ -n "$rw_id" ]; then
+			watch_json=$(jq -cn --arg id "$rw_id" --argjson now "$now_ts" \
+				'{id:$id,state:"pending_reboot",pid:0,step:0,max_steps:6,ok_streak:0,ok_target:2,fail_streak:0,fail_limit:3,
+				  interval_sec:15,window_sec:90,elapsed_sec:0,server_now:$now,last_probe_ok:null,
+				  message:"待重启路由器后自动启动 90 秒看门狗健康验证"}')
+		else
+			watch_json=$(jq -cn --argjson now "$now_ts" \
+				'{id:"",state:"standby",pid:0,step:0,max_steps:6,ok_streak:0,ok_target:2,fail_streak:0,fail_limit:3,
+				  interval_sec:15,window_sec:90,elapsed_sec:0,server_now:$now,last_probe_ok:null,
+				  message:"90 秒看门狗就绪：补丁应用后需连续 2/2 探测通过，连续 3 次失败自动回滚"}')
+		fi
+	fi
+	jq -cn --arg version "1.1.0" --arg repo "$repo" --arg branch "$branch" \
 		--argjson use_mirror "$( [ "$use_m" = "1" ] && echo true || echo false )" \
 		--argjson auto_check "$( [ "$auto_c" = "1" ] && echo true || echo false )" \
 		--arg build_tag "$tag" --arg build_date "$bdate" --arg model "$model" --arg board "$board" \
 		--argjson applied_count "$applied_cnt" --argjson pending_count "$pending_cnt" \
 		--argjson critical_count "$crit_cnt" --argjson checked_at "$checked_at" \
-		--arg reboot_watch_id "$rw_id" --argjson patches "$patches_json" \
+		--arg reboot_watch_id "$rw_id" --argjson watchdog "$watch_json" --argjson patches "$patches_json" \
 		'{ok:true,version:$version,repo:$repo,branch:$branch,use_mirror:$use_mirror,auto_check:$auto_check,
 		  build_tag:$build_tag,build_date:$build_date,model:$model,board:$board,
 		  applied_count:$applied_count,pending_count:$pending_count,critical_count:$critical_count,
-		  checked_at:$checked_at,reboot_watch_id:$reboot_watch_id,patches:$patches}'
+		  checked_at:$checked_at,reboot_watch_id:$reboot_watch_id,watchdog:$watchdog,patches:$patches}'
 }
 
 cmd_check() {
@@ -575,11 +655,19 @@ cmd_watch() {
 	valid_patch_id "$id" || return 1
 	local interval="${ZWRT_FIX_WATCH_INTERVAL:-15}"
 	case "$interval" in ''|*[!0-9]*) interval=15 ;; esac
+	local start_ts
+	start_ts=$(date +%s)
 
-	local step=0 ok_streak=0 fail_streak=0
+	[ -f "${APPLIED_DIR}/${id}.json" ] || return 0
+	write_watch_state "$id" "probing" 0 6 0 0 "$interval" "$start_ts" "null" "90 秒 LuCI 健康看门狗已启动，等待第 1 次探测…" "$$"
+
+	local step=0 ok_streak=0 fail_streak=0 cur_step=0
 	while [ "$step" -lt 6 ]; do
 		[ "$step" -gt 0 ] && [ "$interval" -gt 0 ] && sleep "$interval"
+		[ -f "${APPLIED_DIR}/${id}.json" ] || return 0
+		cur_step=$((step + 1))
 		if probe_luci_health; then
+			[ -f "${APPLIED_DIR}/${id}.json" ] || return 0
 			ok_streak=$((ok_streak + 1))
 			fail_streak=0
 			if [ "$ok_streak" -ge 2 ]; then
@@ -591,9 +679,12 @@ cmd_watch() {
 					rm -f "$REBOOT_WATCH_FILE"
 				fi
 				append_audit "watchdog_verified" "$id" true "healthy" "LuCI 健康探测连续 2 次通过，看门狗退出"
+				write_watch_state "$id" "verified" "$cur_step" 6 "$ok_streak" 0 "$interval" "$start_ts" "true" "LuCI 健康探测连续 2/2 通过，补丁已锁定验证" "$$"
 				return 0
 			fi
+			write_watch_state "$id" "probing" "$cur_step" 6 "$ok_streak" 0 "$interval" "$start_ts" "true" "第 ${cur_step}/6 轮探测通过（${ok_streak}/2），等待连续确认…" "$$"
 		else
+			[ -f "${APPLIED_DIR}/${id}.json" ] || return 0
 			fail_streak=$((fail_streak + 1))
 			ok_streak=0
 			if [ "$fail_streak" -ge 3 ]; then
@@ -601,20 +692,24 @@ cmd_watch() {
 				if [ -f "$REBOOT_WATCH_FILE" ] && [ "$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)" = "$id" ]; then
 					rm -f "$REBOOT_WATCH_FILE"
 				fi
+				write_watch_state "$id" "rolled_back" "$cur_step" 6 0 "$fail_streak" "$interval" "$start_ts" "false" "连续 3 次健康探测失败，已触发看门狗强制回滚" "$$"
 				if [ -z "$SR" ]; then
 					[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd restart >/dev/null 2>&1 || true
 					[ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1 || true
 				fi
 				return 0
 			fi
+			write_watch_state "$id" "probing" "$cur_step" 6 0 "$fail_streak" "$interval" "$start_ts" "false" "第 ${cur_step}/6 轮探测失败（${fail_streak}/3），达 3 次将自动回滚…" "$$"
 		fi
 		step=$((step + 1))
 	done
+	[ -f "${APPLIED_DIR}/${id}.json" ] || return 0
 	# Clear stale reboot-watch marker on inconclusive timeout so next reboot does not loop
 	if [ -f "$REBOOT_WATCH_FILE" ] && [ "$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)" = "$id" ]; then
 		rm -f "$REBOOT_WATCH_FILE"
 	fi
 	append_audit "watchdog_timeout" "$id" false "inconclusive" "90 秒看门狗未形成连续通过或连续失败判定，已退出"
+	write_watch_state "$id" "timeout" 6 6 "$ok_streak" "$fail_streak" "$interval" "$start_ts" "null" "90 秒看门狗未形成连续判定，已退出" "$$"
 	return 0
 }
 
@@ -754,6 +849,7 @@ cmd_apply() (
 	refresh_dash_cache_if_manifest
 
 	if [ "$reboot_req" = "true" ]; then
+		rm -f "$WATCH_STATE_FILE" 2>/dev/null || true
 		jq -cn --arg id "$id" --arg build_tag "$cur_tag" --argjson created_at "$(date +%s)" \
 			'{id:$id,build_tag:$build_tag,created_at:$created_at}' > "${REBOOT_WATCH_FILE}.tmp" \
 			&& mv -f "${REBOOT_WATCH_FILE}.tmp" "$REBOOT_WATCH_FILE"
@@ -770,7 +866,16 @@ cmd_apply() (
 		exec 9>&- 2>/dev/null || true
 		cmd_watch "$id" >/dev/null 2>&1 || true
 	else
-		( cmd_watch "$id" ) </dev/null >/dev/null 2>&1 9>&- &
+		local iv_now start_now wpid
+		iv_now="${ZWRT_FIX_WATCH_INTERVAL:-15}"
+		case "$iv_now" in ''|*[!0-9]*) iv_now=15 ;; esac
+		start_now=$(date +%s)
+		write_watch_state "$id" "probing" 0 6 0 0 "$iv_now" "$start_now" "null" "90 秒 LuCI 健康看门狗已启动，等待第 1 次探测…" 0
+		sh "$0" watch "$id" </dev/null >/dev/null 2>&1 9>&- &
+		wpid=$!
+		if [ -s "$WATCH_STATE_FILE" ] && [ "$(jq -r '.id // ""' "$WATCH_STATE_FILE" 2>/dev/null || true)" = "$id" ] && [ "$(jq -r '.pid // 0' "$WATCH_STATE_FILE" 2>/dev/null || echo 0)" = "0" ]; then
+			write_watch_state "$id" "probing" 0 6 0 0 "$iv_now" "$start_now" "null" "90 秒 LuCI 健康看门狗已启动，等待第 1 次探测…" "$wpid"
+		fi
 	fi
 
 	jq -cn --arg id "$id" --argjson files "$fcnt" \
@@ -841,6 +946,15 @@ cmd_undo() (
 	if [ -f "$REBOOT_WATCH_FILE" ] && [ "$(jq -r '.id // ""' "$REBOOT_WATCH_FILE" 2>/dev/null || true)" = "$id" ]; then
 		rm -f "$REBOOT_WATCH_FILE"
 	fi
+	if [ "$reason" = "manual_undo" ] && [ -s "$WATCH_STATE_FILE" ] && [ "$(jq -r '.id // ""' "$WATCH_STATE_FILE" 2>/dev/null || true)" = "$id" ]; then
+		local old_wpid
+		old_wpid=$(jq -r '.pid // 0' "$WATCH_STATE_FILE" 2>/dev/null || echo 0)
+		case "$old_wpid" in ''|*[!0-9]*) old_wpid=0 ;; esac
+		if [ -z "$SR" ] && [ "$old_wpid" -gt 1 ]; then
+			kill "$old_wpid" 2>/dev/null || true
+		fi
+		rm -f "$WATCH_STATE_FILE" 2>/dev/null || true
+	fi
 
 	reload_services_list "$svcs"
 	append_audit "undo" "$id" true "$reason" "已撤销补丁并恢复原始文件"
@@ -869,7 +983,7 @@ cmd_boot() {
 	fi
 
 	if [ "$mismatch" = "1" ]; then
-		rm -rf "${APPLIED_DIR}"/* "${BACKUP_DIR}"/* "$PENDING_FILE" "$REBOOT_WATCH_FILE" 2>/dev/null || true
+		rm -rf "${APPLIED_DIR}"/* "${BACKUP_DIR}"/* "$PENDING_FILE" "$REBOOT_WATCH_FILE" "$WATCH_STATE_FILE" 2>/dev/null || true
 		mkdir -p "$APPLIED_DIR" "$BACKUP_DIR" 2>/dev/null || true
 		append_audit "sysupgrade_state_reset" "system" true "build_tag_changed" "固件版本由 ${old_tag} 变更至 ${cur_tag}，已清空旧补丁与备份状态"
 		refresh_dash_cache_if_manifest
@@ -907,7 +1021,7 @@ cmd_boot() {
 			if [ "${ZWRT_FIX_WATCH_SYNC:-0}" = "1" ]; then
 				cmd_watch "$wid" >/dev/null 2>&1 || true
 			else
-				( cmd_watch "$wid" ) </dev/null >/dev/null 2>&1 &
+				sh "$0" watch "$wid" </dev/null >/dev/null 2>&1 9>&- &
 			fi
 		else
 			rm -f "$REBOOT_WATCH_FILE"

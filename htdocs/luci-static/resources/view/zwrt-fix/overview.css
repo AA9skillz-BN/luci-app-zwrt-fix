@@ -1,4 +1,4 @@
-/* ZWRT Patch & Self-Heal Center (v1.0.0) — Dark/Light Theme Token Adaptive Styles */
+/* ZWRT Patch & Self-Heal Center (v1.1.0) — Dark/Light Theme Token Adaptive Styles */
 .zfx-wrap {
 	display: flex;
 	flex-direction: column;
@@ -255,3 +255,252 @@
 .zfx-sha {
 	font-size: 0.76rem;
 }
+
+/* 90s LuCI Watchdog Live Pulse Ring */
+.zfx-wd-card.is-probing { border-color: var(--brand, #2563eb); }
+.zfx-wd-card.is-verified { border-color: var(--success, #10b981); }
+.zfx-wd-card.is-rolled_back { border-color: var(--danger, #ef4444); }
+.zfx-wd-card.is-pending_reboot,
+.zfx-wd-card.is-timeout { border-color: var(--warning, #d97706); }
+
+.zfx-wd-layout {
+	display: flex;
+	align-items: center;
+	gap: 16px;
+	flex-wrap: wrap;
+}
+
+.zfx-wd-ring-host {
+	flex: 0 0 96px;
+	width: 96px;
+	height: 96px;
+}
+
+.zfx-wd-svg {
+	display: block;
+	width: 100%;
+	height: 100%;
+}
+
+.zfx-wd-track {
+	fill: none;
+	stroke: var(--hairline, rgba(127, 127, 127, 0.28));
+	stroke-width: 7;
+}
+
+.zfx-wd-track.is-dashed { stroke-dasharray: 6 4; }
+.zfx-wd-track.is-pending_reboot { stroke: var(--warning, #d97706); stroke-opacity: 0.65; }
+
+.zfx-wd-arc {
+	fill: none;
+	stroke-width: 7;
+	stroke-linecap: round;
+	transition: stroke-dashoffset 0.35s ease;
+}
+
+.zfx-wd-arc.is-probing { stroke: var(--brand, #2563eb); }
+.zfx-wd-arc.is-verified { stroke: var(--success, #10b981); }
+.zfx-wd-arc.is-rolled_back { stroke: var(--danger, #ef4444); }
+.zfx-wd-arc.is-timeout { stroke: var(--warning, #d97706); }
+
+.zfx-wd-halo {
+	fill: none;
+	stroke: var(--brand, #2563eb);
+	stroke-width: 2;
+	opacity: 0.55;
+	animation: zfxPulse 1.6s ease-out infinite;
+}
+
+.zfx-wd-inner-warn {
+	fill: none;
+	stroke: var(--danger, #ef4444);
+	stroke-width: 1.6;
+	stroke-dasharray: 4 3;
+	opacity: 0.72;
+}
+
+.zfx-wd-main {
+	font-size: 20px;
+	font-weight: 700;
+	fill: var(--text, currentColor);
+	font-variant-numeric: tabular-nums;
+}
+
+.zfx-wd-main.is-verified { fill: var(--success, #10b981); }
+.zfx-wd-main.is-rolled_back { fill: var(--danger, #ef4444); }
+.zfx-wd-main.is-probing { fill: var(--brand, #2563eb); }
+.zfx-wd-main.is-timeout,
+.zfx-wd-main.is-pending_reboot { fill: var(--warning, #d97706); }
+
+.zfx-wd-sub {
+	font-size: 10.5px;
+	font-weight: 600;
+	fill: var(--text-muted, currentColor);
+	opacity: 0.85;
+	font-variant-numeric: tabular-nums;
+}
+
+.zfx-wd-info {
+	flex: 1 1 260px;
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
+	min-width: 0;
+}
+
+.zfx-wd-top {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+	font-size: 0.96rem;
+}
+
+.zfx-wd-id {
+	font-size: 0.78rem;
+	padding: 2px 7px;
+	border-radius: 6px;
+	background: var(--control-bg, rgba(127, 127, 127, 0.16));
+}
+
+.zfx-wd-stepper {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+	font-size: 0.78rem;
+	font-variant-numeric: tabular-nums;
+}
+
+.zfx-wd-step {
+	padding: 3px 9px;
+	border-radius: 999px;
+	font-weight: 600;
+	background: var(--control-bg, rgba(127, 127, 127, 0.15));
+	border: 1px solid var(--hairline, rgba(127, 127, 127, 0.25));
+}
+
+.zfx-wd-step.is-done {
+	background: var(--success-surface, rgba(16, 185, 129, 0.16));
+	border-color: var(--success, #10b981);
+	color: var(--success, #10b981);
+}
+
+.zfx-wd-step.is-active {
+	background: var(--brand-subtle, rgba(37, 99, 235, 0.16));
+	border-color: var(--brand, #2563eb);
+	color: var(--brand, #2563eb);
+}
+
+.zfx-wd-step.is-fail {
+	background: var(--danger-surface, rgba(239, 68, 68, 0.16));
+	border-color: var(--danger, #ef4444);
+	color: var(--danger, #ef4444);
+}
+
+.zfx-wd-sep { opacity: 0.55; }
+
+.zfx-wd-fail {
+	padding: 3px 9px;
+	border-radius: 999px;
+	font-weight: 600;
+	background: var(--control-bg, rgba(127, 127, 127, 0.14));
+}
+
+.zfx-wd-fail.is-warn {
+	background: var(--danger-surface, rgba(239, 68, 68, 0.16));
+	color: var(--danger, #ef4444);
+}
+
+.zfx-wd-msg { font-size: 0.84rem; font-weight: 600; line-height: 1.45; }
+.zfx-wd-trust { font-size: 0.76rem; color: var(--text-muted, inherit); opacity: 0.82; }
+
+/* 3-Tier Service Health Topology Cards */
+.zfx-topo-panel { gap: 12px; }
+.zfx-topo-svg-wrap { width: 100%; overflow-x: auto; }
+.zfx-topo-svg { display: block; width: 100%; min-width: 420px; height: auto; }
+.zfx-topo-box { fill: var(--surface-subtle, rgba(127, 127, 127, 0.1)); stroke: var(--hairline, rgba(127, 127, 127, 0.32)); stroke-width: 1.5; }
+.zfx-topo-node.is-ok .zfx-topo-box { stroke: var(--success, #10b981); }
+.zfx-topo-node.is-bad .zfx-topo-box { stroke: var(--danger, #ef4444); stroke-dasharray: 5 3; }
+.zfx-topo-ico { fill: var(--control-bg, rgba(127, 127, 127, 0.24)); }
+.zfx-topo-node.is-ok .zfx-topo-ico { fill: var(--success, #10b981); }
+.zfx-topo-node.is-bad .zfx-topo-ico { fill: var(--danger, #ef4444); }
+.zfx-topo-glyph { font-size: 12px; font-weight: 700; fill: var(--on-brand, #f8fafc); }
+.zfx-topo-node.is-idle .zfx-topo-glyph { fill: var(--text, currentColor); }
+.zfx-topo-title { font-size: 12.5px; font-weight: 700; fill: var(--text, currentColor); }
+.zfx-topo-stat { font-size: 11px; fill: var(--text-muted, currentColor); opacity: 0.82; font-variant-numeric: tabular-nums; }
+.zfx-topo-edge { stroke: var(--hairline, rgba(127, 127, 127, 0.45)); stroke-width: 2; }
+.zfx-topo-edge.is-ok { stroke: var(--success, #10b981); }
+.zfx-topo-edge.is-bad { stroke: var(--danger, #ef4444); stroke-dasharray: 4 3; }
+.zfx-topo-arrow { fill: var(--hairline, rgba(127, 127, 127, 0.55)); }
+.zfx-topo-arrow.is-ok { fill: var(--success, #10b981); }
+.zfx-topo-arrow.is-bad { fill: var(--danger, #ef4444); }
+
+.zfx-tiers { display: flex; flex-direction: column; gap: 12px; }
+.zfx-tier-grp { display: flex; flex-direction: column; gap: 8px; }
+.zfx-tier-hdr { display: flex; align-items: center; gap: 8px; font-size: 0.84rem; }
+.zfx-tier-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--hairline, rgba(127, 127, 127, 0.45)); }
+.zfx-tier-dot.is-ok { background: var(--success, #10b981); }
+.zfx-tier-dot.is-bad { background: var(--danger, #ef4444); }
+.zfx-tier-cnt { margin-left: auto; font-size: 0.76rem; color: var(--text-muted, inherit); font-variant-numeric: tabular-nums; }
+
+.zfx-svc-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+	gap: 10px;
+}
+
+.zfx-svc-card {
+	padding: 11px 13px;
+	border-radius: 10px;
+	border: 1px solid var(--hairline, rgba(127, 127, 127, 0.24));
+	background: var(--surface-subtle, rgba(127, 127, 127, 0.06));
+	display: flex;
+	flex-direction: column;
+	gap: 9px;
+}
+
+.zfx-svc-card.is-down { border-color: var(--danger, #ef4444); }
+.zfx-svc-card.is-uninstalled { opacity: 0.65; }
+
+.zfx-svc-head {
+	display: flex;
+	justify-content: space-between;
+	align-items: flex-start;
+	gap: 8px;
+}
+
+.zfx-svc-name {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.zfx-svc-name strong { font-size: 0.86rem; }
+.zfx-svc-name code { font-size: 0.74rem; opacity: 0.75; }
+
+.zfx-svc-foot {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 8px;
+}
+
+.zfx-svc-mode { font-size: 0.74rem; color: var(--text-muted, inherit); opacity: 0.8; }
+
+@keyframes zfxPulse {
+	0% { opacity: 0.65; }
+	70% { opacity: 0.1; }
+	100% { opacity: 0.65; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.zfx-wd-halo,
+	.zfx-wd-arc,
+	.zfx-tab { animation: none !important; transition: none !important; }
+}
+
+html[data-aurora-motion="off"] .zfx-wd-halo,
+html[data-aurora-motion="off"] .zfx-wd-arc,
+html[data-aurora-motion="off"] .zfx-tab { animation: none !important; transition: none !important; }

@@ -28,7 +28,248 @@ function sevMeta(sev) {
 	return { label: '可选优化', cls: 'zfx-sev-opt' };
 }
 
+function escHtml(s) {
+	return String(s == null ? '' : s)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+function clamp(v, lo, hi) {
+	return Math.max(lo, Math.min(hi, v));
+}
+
+function clipText(str, maxUnits) {
+	var s = String(str == null ? '' : str);
+	var units = 0;
+	var out = '';
+	for (var i = 0; i < s.length; i++) {
+		var w = s.charCodeAt(i) > 0x7f ? 1.85 : 1;
+		if (units + w > maxUnits) return out + '…';
+		units += w;
+		out += s.charAt(i);
+	}
+	return out;
+}
+
+var SERVICE_META = {
+	'uhttpd':          { tier: 'control', label: 'LuCI Web 服务' },
+	'rpcd':            { tier: 'control', label: 'UBUS RPC 总线' },
+	'dnsmasq':         { tier: 'network', label: 'DNS / DHCP 服务' },
+	'firewall':        { tier: 'network', label: 'nftables 防火墙' },
+	'fm350d':          { tier: 'network', label: '5G 蜂窝守护' },
+	'zwrt-fancontrol': { tier: 'modules', label: '温控风扇守护' },
+	'zwrt-behav':      { tier: 'modules', label: '终端管控规则' },
+	'zwrt-pbr':        { tier: 'modules', label: '多上行策略路由' }
+};
+
+function computeWatchdogViewModel(status) {
+	var st = (status && typeof status === 'object') ? status : {};
+	var raw = (st.watchdog && typeof st.watchdog === 'object') ? st.watchdog : null;
+	var state = raw ? String(raw.state || 'standby') : (st.reboot_watch_id ? 'pending_reboot' : 'standby');
+	var id = raw ? String(raw.id || '') : String(st.reboot_watch_id || '');
+	var step = Math.max(0, Number(raw && raw.step || 0) || 0);
+	var maxSteps = Math.max(1, Number(raw && raw.max_steps || 6) || 6);
+	var okStreak = Math.max(0, Number(raw && raw.ok_streak || 0) || 0);
+	var okTarget = Math.max(1, Number(raw && raw.ok_target || 2) || 2);
+	var failStreak = Math.max(0, Number(raw && raw.fail_streak || 0) || 0);
+	var failLimit = Math.max(1, Number(raw && raw.fail_limit || 3) || 3);
+	var windowSec = Math.max(1, Number(raw && raw.window_sec || 90) || 90);
+	var elapsedSec = Math.max(0, Number(raw && raw.elapsed_sec || 0) || 0);
+	var msg = raw && raw.message ? String(raw.message) : (
+		state === 'pending_reboot'
+			? '待重启路由器后自动启动 90 秒看门狗健康验证'
+			: '90 秒看门狗就绪：补丁应用后需连续 2/2 探测通过，连续 3 次失败自动回滚'
+	);
+
+	var progressPct = 0;
+	if (state === 'verified' || state === 'rolled_back' || state === 'timeout') {
+		progressPct = 100;
+	} else if (state === 'probing') {
+		var stepPct = Math.round((step / maxSteps) * 100);
+		var timePct = elapsedSec > 0 ? Math.round((elapsedSec / windowSec) * 100) : 0;
+		progressPct = clamp(Math.max(stepPct, timePct), 8, 99);
+	}
+	var remainingSec = state === 'probing' ? Math.max(0, windowSec - elapsedSec) : 0;
+
+	var probe1 = 'idle';
+	var probe2 = 'idle';
+	if (state === 'verified') {
+		probe1 = 'done';
+		probe2 = 'done';
+	} else if (state === 'rolled_back') {
+		probe1 = 'fail';
+		probe2 = 'fail';
+	} else if (state === 'probing') {
+		if (okStreak >= 2) {
+			probe1 = 'done'; probe2 = 'done';
+		} else if (okStreak === 1) {
+			probe1 = 'done'; probe2 = 'active';
+		} else if (failStreak > 0) {
+			probe1 = 'fail'; probe2 = 'idle';
+		} else {
+			probe1 = 'active'; probe2 = 'idle';
+		}
+	}
+
+	return {
+		state: state,
+		id: id,
+		step: step,
+		maxSteps: maxSteps,
+		okStreak: okStreak,
+		okTarget: okTarget,
+		failStreak: failStreak,
+		failLimit: failLimit,
+		windowSec: windowSec,
+		elapsedSec: elapsedSec,
+		remainingSec: remainingSec,
+		progressPct: progressPct,
+		probe1: probe1,
+		probe2: probe2,
+		message: msg
+	};
+}
+
+function renderWatchdogRingSvg(vm) {
+	var m = vm || computeWatchdogViewModel({});
+	var r = 44;
+	var C = 2 * Math.PI * r;
+	var dashOffset = C * (1 - clamp(m.progressPct, 0, 100) / 100);
+	var mainTxt = '90s';
+	var subTxt = '就绪待命';
+	var isDashedTrack = (m.state === 'standby' || m.state === 'pending_reboot');
+
+	if (m.state === 'pending_reboot') {
+		mainTxt = '待重启'; subTxt = '开机验证';
+	} else if (m.state === 'probing') {
+		mainTxt = m.remainingSec + 's'; subTxt = '探测 ' + m.okStreak + '/' + m.okTarget;
+	} else if (m.state === 'verified') {
+		mainTxt = '✓'; subTxt = m.okTarget + '/' + m.okTarget + ' 通过';
+	} else if (m.state === 'rolled_back') {
+		mainTxt = '↺'; subTxt = '已回滚';
+	} else if (m.state === 'timeout') {
+		mainTxt = '!'; subTxt = '探测超时';
+	}
+
+	var halo = m.state === 'probing'
+		? '<circle cx="56" cy="56" r="50" class="zfx-wd-halo"/>'
+		: (m.state === 'rolled_back'
+			? '<circle cx="56" cy="56" r="36" class="zfx-wd-inner-warn"/>'
+			: '');
+
+	var arc = m.progressPct > 0
+		? '<circle cx="56" cy="56" r="' + r + '" class="zfx-wd-arc is-' + escHtml(m.state) +
+			'" stroke-dasharray="' + C.toFixed(2) + '" stroke-dashoffset="' + dashOffset.toFixed(2) +
+			'" transform="rotate(-90 56 56)"/>'
+		: '';
+
+	var aria = '90秒看门狗状态：' + m.state + '，' + m.message;
+	return '<svg class="zfx-wd-svg is-' + escHtml(m.state) + '" viewBox="0 0 112 112" role="img" aria-label="' + escHtml(aria) + '">' +
+		halo +
+		'<circle cx="56" cy="56" r="' + r + '" class="zfx-wd-track' + (isDashedTrack ? ' is-dashed' : '') + ' is-' + escHtml(m.state) + '"/>' +
+		arc +
+		'<text x="56" y="54" text-anchor="middle" class="zfx-wd-main is-' + escHtml(m.state) + '">' + escHtml(mainTxt) + '</text>' +
+		'<text x="56" y="72" text-anchor="middle" class="zfx-wd-sub">' + escHtml(subTxt) + '</text>' +
+		'</svg>';
+}
+
+function computeServiceTopology(services) {
+	var list = Array.isArray(services) ? services : [];
+	var defs = [
+		{ id: 'control', title: 'Web 管理平面', items: [] },
+		{ id: 'network', title: '网络与转发平面', items: [] },
+		{ id: 'modules', title: 'ZWRT 扩展模块', items: [] }
+	];
+	var byTier = { control: defs[0], network: defs[1], modules: defs[2] };
+	var runningCount = 0, downCount = 0, standbyCount = 0, uninstalledCount = 0;
+
+	for (var i = 0; i < list.length; i++) {
+		var s = list[i] || {};
+		var name = String(s.name || '');
+		var meta = SERVICE_META[name] || { tier: 'modules', label: name || '未知服务' };
+		var mode = s.mode === 'oneshot' ? 'oneshot' : 'daemon';
+		var state = 'uninstalled';
+		if (!s.installed) {
+			uninstalledCount++;
+		} else if (mode === 'oneshot') {
+			if (s.running) { state = 'active'; runningCount++; }
+			else { state = 'standby'; standbyCount++; }
+		} else {
+			if (s.running) { state = 'running'; runningCount++; }
+			else { state = 'down'; downCount++; }
+		}
+		byTier[meta.tier].items.push({
+			name: name,
+			label: meta.label,
+			mode: mode,
+			installed: !!s.installed,
+			running: !!s.running,
+			state: state
+		});
+	}
+
+	defs.forEach(function(t) {
+		var hasDown = false, hasActive = false, installedCnt = 0, okCnt = 0;
+		t.items.forEach(function(it) {
+			if (it.installed) installedCnt++;
+			if (it.state === 'down') hasDown = true;
+			if (it.state === 'running' || it.state === 'active') { hasActive = true; okCnt++; }
+		});
+		t.installedCount = installedCnt;
+		t.okCount = okCnt;
+		t.status = hasDown ? 'bad' : (hasActive ? 'ok' : 'idle');
+	});
+
+	return {
+		tiers: defs,
+		runningCount: runningCount,
+		downCount: downCount,
+		standbyCount: standbyCount,
+		uninstalledCount: uninstalledCount
+	};
+}
+
+function renderServiceTopologySvg(topo) {
+	var t = topo || computeServiceTopology([]);
+	var boxes = [
+		{ x: 14,  w: 184, tier: t.tiers[0] },
+		{ x: 228, w: 184, tier: t.tiers[1] },
+		{ x: 442, w: 184, tier: t.tiers[2] }
+	];
+	var parts = '';
+	parts += '<path d="M 198 42 L 228 42" class="zfx-topo-edge is-' + escHtml(t.tiers[0].status) + '"/>';
+	parts += '<polygon points="222,38 228,42 222,46" class="zfx-topo-arrow is-' + escHtml(t.tiers[0].status) + '"/>';
+	parts += '<path d="M 412 42 L 442 42" class="zfx-topo-edge is-' + escHtml(t.tiers[1].status) + '"/>';
+	parts += '<polygon points="436,38 442,42 436,46" class="zfx-topo-arrow is-' + escHtml(t.tiers[1].status) + '"/>';
+
+	for (var i = 0; i < boxes.length; i++) {
+		var b = boxes[i];
+		var tr = b.tier;
+		var glyph = tr.status === 'ok' ? '✓' : (tr.status === 'bad' ? '✕' : '○');
+		var statTxt = tr.installedCount > 0 ? (tr.okCount + '/' + tr.installedCount + ' 活跃') : '未安装';
+		parts += '<g class="zfx-topo-node is-' + escHtml(tr.status) + '">' +
+			'<rect x="' + b.x + '" y="12" width="' + b.w + '" height="60" rx="12" class="zfx-topo-box"/>' +
+			'<circle cx="' + (b.x + 22) + '" cy="42" r="11" class="zfx-topo-ico"/>' +
+			'<text x="' + (b.x + 22) + '" y="46" text-anchor="middle" class="zfx-topo-glyph">' + escHtml(glyph) + '</text>' +
+			'<svg x="' + (b.x + 40) + '" y="18" width="' + (b.w - 48) + '" height="48" overflow="hidden">' +
+				'<text x="0" y="18" class="zfx-topo-title">' + escHtml(clipText(tr.title, 13)) + '</text>' +
+				'<text x="0" y="38" class="zfx-topo-stat">' + escHtml(statTxt) + '</text>' +
+			'</svg>' +
+			'</g>';
+	}
+	var aria = '服务健康 3 层拓扑：运行 ' + t.runningCount + '，异常 ' + t.downCount + '，待命 ' + t.standbyCount;
+	return '<svg class="zfx-topo-svg" viewBox="0 0 640 84" role="img" aria-label="' + escHtml(aria) + '">' + parts + '</svg>';
+}
+
 return view.extend({
+	escHtml: escHtml,
+	computeWatchdogViewModel: computeWatchdogViewModel,
+	renderWatchdogRingSvg: renderWatchdogRingSvg,
+	computeServiceTopology: computeServiceTopology,
+	renderServiceTopologySvg: renderServiceTopologySvg,
 	load: function() {
 		return Promise.all([
 			callStatus().catch(function() { return { ok: false }; }),
@@ -43,16 +284,53 @@ return view.extend({
 		this.svcData = data[1] || { services: [] };
 		this.auditData = data[2] || { entries: [] };
 		this.activeTab = 'patches';
+		this._watchTimer = null;
 
 		var root = E('div', { 'class': 'zfx-wrap' }, [
-			E('link', { 'rel': 'stylesheet', 'href': L.resource('view/zwrt-fix/overview.css') + '?v=1.0.0' }),
+			E('link', { 'rel': 'stylesheet', 'href': L.resource('view/zwrt-fix/overview.css') + '?v=1.1.0' }),
 			this.renderHeader(),
 			this.renderTabs(),
 			E('div', { 'id': 'zfx-body', 'class': 'zfx-body' })
 		]);
 
-		setTimeout(function() { self.renderTabContent(); }, 0);
+		setTimeout(function() {
+			self.renderTabContent();
+			if (self.st && self.st.watchdog && self.st.watchdog.state === 'probing')
+				self.startWatchPoll();
+		}, 0);
 		return root;
+	},
+
+	stopWatchPoll: function() {
+		if (this._watchTimer) {
+			clearInterval(this._watchTimer);
+			this._watchTimer = null;
+		}
+	},
+
+	startWatchPoll: function() {
+		var self = this;
+		if (this._watchTimer) return;
+		this._watchTimer = setInterval(function() {
+			callStatus().then(function(st) {
+				if (!st || !st.ok) return;
+				var prevState = self.st && self.st.watchdog && self.st.watchdog.state;
+				self.st = st;
+				var ac = document.getElementById('zfx-applied-cnt');
+				var pc = document.getElementById('zfx-pending-cnt');
+				if (ac) ac.textContent = String(st.applied_count || 0);
+				if (pc) pc.textContent = String(st.pending_count || 0);
+				if (self.activeTab === 'patches') self.renderTabContent();
+				var curState = st.watchdog && st.watchdog.state;
+				if (curState !== 'probing') {
+					self.stopWatchPoll();
+					if (prevState === 'probing' && st.watchdog && st.watchdog.message) {
+						ui.addNotification(null, E('p', st.watchdog.message), curState === 'verified' ? 'info' : 'danger');
+					}
+					self.refreshAll();
+				}
+			}).catch(function() {});
+		}, 3000);
 	},
 
 	renderHeader: function() {
@@ -160,11 +438,38 @@ return view.extend({
 		var st = this.st;
 		var patches = Array.isArray(st.patches) ? st.patches : [];
 
-		var banner = E('div', { 'class': 'zfx-notice' }, [
-			E('strong', {}, '安全信任模型：'),
-			'补丁清单（含权威 SHA-256）始终直连官方 GitHub 拉取，绝不经过第三方镜像；启用加速仅用于下载载荷文件并在写入前逐一验签与语法预检。',
-			st.reboot_watch_id ? E('div', { 'class': 'zfx-warn-line' }, '待验证补丁：' + st.reboot_watch_id + '（重启路由器后将自动执行 90 秒看门狗健康验证）') : ''
+		var vm = computeWatchdogViewModel(st);
+		var ringHost = E('div', { 'class': 'zfx-wd-ring-host' });
+		ringHost.innerHTML = renderWatchdogRingSvg(vm);
+
+		function probePill(label, pState) {
+			var ico = pState === 'done' ? '✓ ' : (pState === 'active' ? '● ' : (pState === 'fail' ? '✕ ' : '○ '));
+			return E('span', { 'class': 'zfx-wd-step is-' + pState }, ico + label);
+		}
+
+		var watchCard = E('section', { 'class': 'zfx-card zfx-wd-card is-' + vm.state }, [
+			E('div', { 'class': 'zfx-wd-layout' }, [
+				ringHost,
+				E('div', { 'class': 'zfx-wd-info' }, [
+					E('div', { 'class': 'zfx-wd-top' }, [
+						E('strong', {}, '90 秒 LuCI 健康看门狗'),
+						vm.id ? E('code', { 'class': 'zfx-wd-id' }, vm.id) : E('span', { 'class': 'zfx-badge zfx-sev-opt' }, '自动保护已就绪')
+					]),
+					E('div', { 'class': 'zfx-wd-stepper' }, [
+						probePill('探测 1/2 (uhttpd + ubus)', vm.probe1),
+						E('span', { 'class': 'zfx-wd-sep' }, '→'),
+						probePill('探测 2/2 (锁定验证)', vm.probe2),
+						E('span', { 'class': 'zfx-wd-fail' + (vm.failStreak > 0 ? ' is-warn' : '') },
+							'失败容忍 ' + vm.failStreak + '/' + vm.failLimit)
+					]),
+					E('div', { 'class': 'zfx-wd-msg' }, vm.message),
+					E('div', { 'class': 'zfx-wd-trust' },
+						'安全信任边界：补丁清单与 SHA-256 始终直连官方 GitHub 拉取；写入前逐一验签并执行语法预检。')
+				])
+			])
 		]);
+
+		var banner = watchCard;
 
 		var listNode;
 		if (!patches.length) {
@@ -305,6 +610,7 @@ return view.extend({
 								return;
 							}
 							ui.addNotification(null, E('p', r.message || '补丁已应用'), 'info');
+							if (r.watch_started) self.startWatchPoll();
 							return self.refreshAll();
 						});
 					}
@@ -381,38 +687,66 @@ return view.extend({
 		}));
 
 		var svcs = (this.svcData && Array.isArray(this.svcData.services)) ? this.svcData.services : [];
-		var svcRows = svcs.map(function(s) {
-			var stateBadge = !s.installed
-				? E('span', { 'class': 'zfx-badge zfx-sev-muted' }, '未安装')
-				: (s.mode === 'oneshot'
-					? (s.running
-						? E('span', { 'class': 'zfx-badge zfx-sev-done' }, '规则生效')
-						: E('span', { 'class': 'zfx-badge zfx-sev-opt' }, '按需待命'))
-					: (s.running
-						? E('span', { 'class': 'zfx-badge zfx-sev-done' }, '运行中')
-						: E('span', { 'class': 'zfx-badge zfx-sev-crit' }, '未运行')));
-			return E('tr', {}, [
-				E('td', {}, E('code', {}, s.name)),
-				E('td', {}, stateBadge),
-				E('td', {}, s.installed ? E('button', {
-					'class': 'cbi-button',
-					'click': function() {
-						callServiceRestart(s.name).then(function(r) {
-							ui.addNotification(null, E('p', (r && r.message) || ('已重启 ' + s.name)), (r && r.ok) ? 'info' : 'danger');
-							return self.refreshAll();
-						});
-					}
-				}, '重启服务') : '-')
+		var topo = computeServiceTopology(svcs);
+		var topoSvgHost = E('div', { 'class': 'zfx-topo-svg-wrap' });
+		topoSvgHost.innerHTML = renderServiceTopologySvg(topo);
+
+		var tierNodes = topo.tiers.map(function(tier) {
+			var cards = tier.items.map(function(it) {
+				var stCls = 'zfx-sev-muted';
+				var stTxt = '— 未安装';
+				if (it.state === 'running') { stCls = 'zfx-sev-done'; stTxt = '● 运行中'; }
+				else if (it.state === 'active') { stCls = 'zfx-sev-done'; stTxt = '◆ 规则生效'; }
+				else if (it.state === 'standby') { stCls = 'zfx-sev-opt'; stTxt = '○ 按需待命'; }
+				else if (it.state === 'down') { stCls = 'zfx-sev-crit'; stTxt = '✕ 未运行'; }
+
+				return E('div', { 'class': 'zfx-svc-card is-' + it.state }, [
+					E('div', { 'class': 'zfx-svc-head' }, [
+						E('div', { 'class': 'zfx-svc-name' }, [
+							E('strong', {}, it.label),
+							E('code', {}, it.name)
+						]),
+						E('span', { 'class': 'zfx-badge ' + stCls }, stTxt)
+					]),
+					E('div', { 'class': 'zfx-svc-foot' }, [
+						E('span', { 'class': 'zfx-svc-mode' }, it.mode === 'oneshot' ? '一次性规则' : '常驻守护'),
+						it.installed ? E('button', {
+							'type': 'button',
+							'class': 'cbi-button',
+							'click': function(ev) {
+								var b = ev.currentTarget;
+								b.disabled = true;
+								callServiceRestart(it.name).then(function(r) {
+									b.disabled = false;
+									ui.addNotification(null, E('p', (r && r.message) || ('已重启 ' + it.name)), (r && r.ok) ? 'info' : 'danger');
+									return self.refreshAll();
+								}).catch(function() { b.disabled = false; });
+							}
+						}, '重启服务') : E('span', { 'class': 'zfx-svc-mode' }, '未安装')
+					])
+				]);
+			});
+			return E('div', { 'class': 'zfx-tier-grp' }, [
+				E('div', { 'class': 'zfx-tier-hdr' }, [
+					E('span', { 'class': 'zfx-tier-dot is-' + tier.status }),
+					E('strong', {}, tier.title),
+					E('span', { 'class': 'zfx-tier-cnt' }, tier.okCount + '/' + tier.installedCount + ' 活跃')
+				]),
+				E('div', { 'class': 'zfx-svc-grid' }, cards)
 			]);
 		});
 
-		var svcCard = E('div', { 'class': 'zfx-card' }, [
-			E('div', { 'class': 'zfx-card-title' }, '关键服务健康矩阵'),
-			E('table', { 'class': 'table zfx-table' }, [
-				E('tr', { 'class': 'tr table-titles' }, [
-					E('th', {}, '服务名称'), E('th', {}, '运行状态'), E('th', {}, '操作')
+		var svcCard = E('div', { 'class': 'zfx-card zfx-topo-panel' }, [
+			E('div', { 'class': 'zfx-card-top' }, [
+				E('div', { 'class': 'zfx-card-title' }, '关键服务健康拓扑'),
+				E('div', { 'class': 'zfx-badges' }, [
+					E('span', { 'class': 'zfx-badge zfx-sev-done' }, '正常 ' + topo.runningCount),
+					topo.downCount > 0 ? E('span', { 'class': 'zfx-badge zfx-sev-crit' }, '异常 ' + topo.downCount) : '',
+					topo.standbyCount > 0 ? E('span', { 'class': 'zfx-badge zfx-sev-opt' }, '待命 ' + topo.standbyCount) : ''
 				])
-			].concat(svcRows))
+			]),
+			topoSvgHost,
+			E('div', { 'class': 'zfx-tiers' }, tierNodes)
 		]);
 
 		return E('div', { 'class': 'zfx-stack' }, [toolCards, svcCard]);

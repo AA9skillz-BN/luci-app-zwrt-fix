@@ -64,7 +64,7 @@ class ZwrtFixContractTests(unittest.TestCase):
     def test_package_contracts_and_makefile_install_harness(self):
         mk = (REPO / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-fix", mk)
-        self.assertIn("PKG_VERSION:=1.0.0", mk)
+        self.assertIn("PKG_VERSION:=1.1.0", mk)
         self.assertIn("PKGARCH:=all", mk)
         self.assertNotIn("$$f", mk)
 
@@ -646,6 +646,8 @@ esac
         self.assertIn("var(--surface", css)
         self.assertIn("var(--hairline", css)
         self.assertIn("var(--brand", css)
+        self.assertIn("prefers-reduced-motion: reduce", css)
+        self.assertIn('html[data-aurora-motion="off"]', css)
 
         # 2) Makefile includes postinst for runtime cache flush & rpcd reload
         mk = (REPO / "Makefile").read_text(encoding="utf-8")
@@ -740,6 +742,196 @@ esac
         cli_src = (REPO / "root/usr/sbin/zwrt-fix").read_text(encoding="utf-8")
         self.assertIn("9>&-", cli_src)
         self.assertIn("cmd_undo() (", cli_src)
+
+    def test_v110_watchdog_live_state_async_pid_precedence_and_undo(self):
+        import time as _time
+        sr, bin_dir, env = make_env(self.tmp)
+        cli = str(REPO / "root/usr/sbin/zwrt-fix")
+
+        # 1) Fresh status returns version 1.1.0 and standby watchdog
+        st0 = json.loads(subprocess.check_output(["sh", cli, "status"], env=env, text=True))
+        self.assertEqual(st0["version"], "1.1.0")
+        self.assertEqual(st0["watchdog"]["state"], "standby")
+
+        # Seed manifest with ok, fail, reboot, and async patches
+        payload = b"#!/bin/sh\necho ok\n"
+        psha = sha256_bytes(payload)
+        pf = self.tmp / "w_ok.sh"
+        pf.write_bytes(payload)
+        manifest = {
+            "schema": 1,
+            "updated_at": "2026-12-23T00:00:00Z",
+            "patches": [
+                {
+                    "id": "fix-w-ok", "title": "Watchdog OK", "summary": "ok",
+                    "severity": "recommended", "models": ["all"], "min_build": "", "max_build": "",
+                    "reboot_required": False, "reload_services": [],
+                    "files": [{"src": "Patches/files/w.sh", "dst": "/usr/sbin/zwrt-w-ok", "mode": "0755", "sha256": psha}],
+                },
+                {
+                    "id": "fix-w-fail", "title": "Watchdog Fail", "summary": "fail",
+                    "severity": "critical", "models": ["all"], "min_build": "", "max_build": "",
+                    "reboot_required": False, "reload_services": [],
+                    "files": [{"src": "Patches/files/w.sh", "dst": "/usr/sbin/zwrt-w-fail", "mode": "0755", "sha256": psha}],
+                },
+                {
+                    "id": "fix-w-rb", "title": "Watchdog Reboot", "summary": "rb",
+                    "severity": "recommended", "models": ["all"], "min_build": "", "max_build": "",
+                    "reboot_required": True, "reload_services": [],
+                    "files": [{"src": "Patches/files/w.sh", "dst": "/usr/sbin/zwrt-w-rb", "mode": "0755", "sha256": psha}],
+                },
+                {
+                    "id": "fix-w-async", "title": "Watchdog Async", "summary": "async",
+                    "severity": "recommended", "models": ["all"], "min_build": "", "max_build": "",
+                    "reboot_required": False, "reload_services": [],
+                    "files": [{"src": "Patches/files/w.sh", "dst": "/usr/sbin/zwrt-w-async", "mode": "0755", "sha256": psha}],
+                },
+            ],
+        }
+        mpath = write_lf(self.tmp / "manifest_w.json", json.dumps(manifest))
+        probe_flag = self.tmp / "w_probe"
+        probe_flag.write_text("ok\n", encoding="utf-8")
+        write_lf(
+            bin_dir / "curl",
+            f"""#!/bin/sh
+dest="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift; dest="$1" ;;
+    http*) url="$1" ;;
+  esac
+  shift
+done
+case "$url" in
+  *Patches/manifest.json*) if [ -n "$dest" ]; then cp "{mpath.as_posix()}" "$dest"; else cat "{mpath.as_posix()}"; fi; exit 0 ;;
+  *Patches/files/w.sh*) cp "{pf.as_posix()}" "$dest"; exit 0 ;;
+  http://127.0.0.1*) [ "$(cat "{probe_flag.as_posix()}" 2>/dev/null)" = "ok" ] && exit 0 || exit 1 ;;
+  *) exit 1 ;;
+esac
+""",
+        ).chmod(0o755)
+        write_lf(bin_dir / "ubus", f'#!/bin/sh\n[ "$(cat "{probe_flag.as_posix()}" 2>/dev/null)" = "ok" ] && echo "{{}}" && exit 0 || exit 1\n').chmod(0o755)
+
+        # 2) Sync apply -> verified (ok_streak=2)
+        ap_ok = json.loads(subprocess.check_output(["sh", cli, "apply", "fix-w-ok"], env=env, text=True))
+        self.assertTrue(ap_ok["ok"])
+        st_ok = json.loads(subprocess.check_output(["sh", cli, "status"], env=env, text=True))
+        self.assertEqual(st_ok["watchdog"]["state"], "verified")
+        self.assertEqual(st_ok["watchdog"]["ok_streak"], 2)
+        self.assertEqual(st_ok["watchdog"]["id"], "fix-w-ok")
+
+        # 3) Failing probe -> rolled_back (fail_streak=3) preserved in status
+        probe_flag.write_text("fail\n", encoding="utf-8")
+        ap_fail = json.loads(subprocess.check_output(["sh", cli, "apply", "fix-w-fail"], env=env, text=True))
+        self.assertTrue(ap_fail["ok"])
+        st_fail = json.loads(subprocess.check_output(["sh", cli, "status"], env=env, text=True))
+        self.assertEqual(st_fail["watchdog"]["state"], "rolled_back")
+        self.assertEqual(st_fail["watchdog"]["fail_streak"], 3)
+        self.assertEqual(st_fail["watchdog"]["id"], "fix-w-fail")
+
+        # 4) Reboot-required patch clears old WATCH_STATE_FILE so pending_reboot wins
+        ap_rb = json.loads(subprocess.check_output(["sh", cli, "apply", "fix-w-rb"], env=env, text=True))
+        self.assertTrue(ap_rb["ok"])
+        st_rb = json.loads(subprocess.check_output(["sh", cli, "status"], env=env, text=True))
+        self.assertEqual(st_rb["watchdog"]["state"], "pending_reboot")
+        self.assertEqual(st_rb["watchdog"]["id"], "fix-w-rb")
+        # Clear reboot-watch for async test
+        (sr / "etc/zwrt-fix/reboot-watch.json").unlink(missing_ok=True)
+
+        # 5) Real async apply pre-seeds probing state with real child PID, and mid-watch manual undo aborts cleanly
+        probe_flag.write_text("ok\n", encoding="utf-8")
+        async_env = dict(env, ZWRT_FIX_WATCH_SYNC="0", ZWRT_FIX_WATCH_INTERVAL="2")
+        ap_async = json.loads(subprocess.check_output(["sh", cli, "apply", "fix-w-async"], env=async_env, text=True))
+        self.assertTrue(ap_async["ok"])
+        self.assertTrue(ap_async["watch_started"])
+        st_probe = json.loads(subprocess.check_output(["sh", cli, "status"], env=async_env, text=True))
+        self.assertEqual(st_probe["watchdog"]["state"], "probing")
+        self.assertEqual(st_probe["watchdog"]["id"], "fix-w-async")
+        self.assertGreater(int(st_probe["watchdog"].get("pid", 0)), 0)
+
+        # Manual undo mid-watch clears WATCH_STATE_FILE and background watch must not overwrite it
+        undo_res = json.loads(subprocess.check_output(["sh", cli, "undo", "fix-w-async"], env=async_env, text=True))
+        self.assertTrue(undo_res["ok"])
+        _time.sleep(2.4)
+        st_after_undo = json.loads(subprocess.check_output(["sh", cli, "status"], env=async_env, text=True))
+        self.assertEqual(st_after_undo["watchdog"]["state"], "standby")
+
+        # 6) Stale probing file (>180s) degrades to timeout
+        write_lf(
+            sr / "tmp/zwrt-fix-watch.json",
+            json.dumps({
+                "id": "fix-stale", "state": "probing", "pid": 999999,
+                "step": 1, "max_steps": 6, "ok_streak": 1, "ok_target": 2,
+                "fail_streak": 0, "fail_limit": 3, "interval_sec": 15,
+                "started_at": 1000, "updated_at": 1000, "message": "stale"
+            }),
+        )
+        st_stale = json.loads(subprocess.check_output(["sh", cli, "status"], env=env, text=True))
+        self.assertEqual(st_stale["watchdog"]["state"], "timeout")
+
+    def test_v110_js_watchdog_ring_and_service_topology(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node required")
+        js_path = (REPO / "htdocs/luci-static/resources/view/zwrt-fix/overview.js").as_posix()
+        script = f"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync({json.dumps(js_path)}, 'utf8').replace(/^'require .*';$/gm, '');
+const view = {{ extend: (obj) => obj }};
+const rpc = {{ declare: () => () => Promise.resolve({{}}) }};
+const ui = {{ showModal: () => {{}}, hideModal: () => {{}}, addNotification: () => {{}} }};
+const L = {{ resource: (p) => p }};
+const E = () => ({{}});
+const mod = new Function('view', 'rpc', 'ui', 'L', 'E', src)(view, rpc, ui, L, E);
+
+assert.strictEqual(typeof mod.escHtml, 'function');
+assert.strictEqual(typeof mod.computeWatchdogViewModel, 'function');
+assert.strictEqual(typeof mod.renderWatchdogRingSvg, 'function');
+assert.strictEqual(typeof mod.computeServiceTopology, 'function');
+assert.strictEqual(typeof mod.renderServiceTopologySvg, 'function');
+
+for (const st of [
+  {{ watchdog: {{ state: 'standby', window_sec: 90 }} }},
+  {{ watchdog: {{ state: 'pending_reboot', id: 'fix-rb', window_sec: 90 }} }},
+  {{ watchdog: {{ state: 'probing', id: 'fix-1', step: 2, max_steps: 6, ok_streak: 1, fail_streak: 0, window_sec: 90, elapsed_sec: 30, message: '<img src=x>' }} }},
+  {{ watchdog: {{ state: 'verified', id: 'fix-1', step: 2, max_steps: 6, ok_streak: 2, fail_streak: 0, window_sec: 90, elapsed_sec: 20 }} }},
+  {{ watchdog: {{ state: 'rolled_back', id: 'fix-bad', step: 3, max_steps: 6, ok_streak: 0, fail_streak: 3, window_sec: 90, elapsed_sec: 45 }} }},
+  {{ watchdog: {{ state: 'timeout', id: 'fix-t', step: 6, max_steps: 6, ok_streak: 1, fail_streak: 1, window_sec: 90, elapsed_sec: 90 }} }},
+]) {{
+  const vm = mod.computeWatchdogViewModel(st);
+  const svg = mod.renderWatchdogRingSvg(vm);
+  assert.ok(svg.includes('<svg') && !svg.includes('NaN') && !svg.includes('<img'), 'bad svg for ' + st.watchdog.state);
+}}
+
+const vmProbe = mod.computeWatchdogViewModel({{ watchdog: {{ state: 'probing', id: 'fix-1', step: 2, max_steps: 6, ok_streak: 1, fail_streak: 0, window_sec: 90, elapsed_sec: 30 }} }});
+assert.strictEqual(vmProbe.probe1, 'done');
+assert.strictEqual(vmProbe.probe2, 'active');
+assert.strictEqual(vmProbe.remainingSec, 60);
+
+const topo = mod.computeServiceTopology([
+  {{ name: 'uhttpd', mode: 'daemon', installed: true, running: true }},
+  {{ name: 'rpcd', mode: 'daemon', installed: true, running: true }},
+  {{ name: 'dnsmasq', mode: 'daemon', installed: true, running: false }},
+  {{ name: 'firewall', mode: 'daemon', installed: true, running: true }},
+  {{ name: 'fm350d', mode: 'daemon', installed: false, running: false }},
+  {{ name: 'zwrt-fancontrol', mode: 'daemon', installed: true, running: true }},
+  {{ name: 'zwrt-behav', mode: 'oneshot', installed: true, running: false }},
+  {{ name: 'zwrt-pbr', mode: 'oneshot', installed: true, running: true }},
+  {{ name: 'custom-extra', mode: 'daemon', installed: true, running: true }}
+]);
+assert.strictEqual(topo.tiers.length, 3);
+assert.strictEqual(topo.tiers[0].status, 'ok');
+assert.strictEqual(topo.tiers[1].status, 'bad');
+assert.strictEqual(topo.tiers[2].status, 'ok');
+assert.strictEqual(topo.tiers[2].items.length, 4);
+const tSvg = mod.renderServiceTopologySvg(topo);
+assert.ok(tSvg.includes('<svg') && tSvg.includes('overflow="hidden"') && tSvg.includes('✓') && tSvg.includes('✕'));
+console.log('fix-viz-ok');
+"""
+        res = subprocess.run([node, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("fix-viz-ok", res.stdout)
 
 
 @unittest.skipUnless(UCODE, "ucode runtime required")
