@@ -8,7 +8,9 @@
 					"check",
 					"preflight",
 					"audit",
-					"service_audit"
+					"service_audit",
+					"config_audit",
+					"diag_bundle"
 				]
 			}
 		},

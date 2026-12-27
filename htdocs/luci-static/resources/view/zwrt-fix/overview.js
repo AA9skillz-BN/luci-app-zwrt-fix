@@ -12,6 +12,8 @@ var callAudit = rpc.declare({ object: 'luci.zwrt_fix', method: 'audit', params: 
 var callHeal = rpc.declare({ object: 'luci.zwrt_fix', method: 'heal', params: ['action'], expect: {} });
 var callServiceAudit = rpc.declare({ object: 'luci.zwrt_fix', method: 'service_audit', expect: {} });
 var callServiceRestart = rpc.declare({ object: 'luci.zwrt_fix', method: 'service_restart', params: ['service'], expect: {} });
+var callConfigAudit = rpc.declare({ object: 'luci.zwrt_fix', method: 'config_audit', expect: {} });
+var callDiagBundle = rpc.declare({ object: 'luci.zwrt_fix', method: 'diag_bundle', expect: {} });
 var callSetConfig = rpc.declare({ object: 'luci.zwrt_fix', method: 'set_config', params: ['repo', 'branch', 'use_mirror', 'auto_check'], expect: {} });
 
 function fmtTime(ts) {
@@ -57,12 +59,15 @@ function clipText(str, maxUnits) {
 var SERVICE_META = {
 	'uhttpd':          { tier: 'control', label: 'LuCI Web 服务' },
 	'rpcd':            { tier: 'control', label: 'UBUS RPC 总线' },
+	'cron':            { tier: 'control', label: '计划任务守护' },
 	'dnsmasq':         { tier: 'network', label: 'DNS / DHCP 服务' },
 	'firewall':        { tier: 'network', label: 'nftables 防火墙' },
+	'network':         { tier: 'network', label: 'netifd 网络管理' },
 	'fm350d':          { tier: 'network', label: '5G 蜂窝守护' },
 	'zwrt-fancontrol': { tier: 'modules', label: '温控风扇守护' },
 	'zwrt-behav':      { tier: 'modules', label: '终端管控规则' },
-	'zwrt-pbr':        { tier: 'modules', label: '多上行策略路由' }
+	'zwrt-pbr':        { tier: 'modules', label: '多上行策略路由' },
+	'zwrt-ledsched':   { tier: 'modules', label: 'LED 定时调度' }
 };
 
 function computeWatchdogViewModel(status) {
@@ -287,7 +292,7 @@ return view.extend({
 		this._watchTimer = null;
 
 		var root = E('div', { 'class': 'zfx-wrap' }, [
-			E('link', { 'rel': 'stylesheet', 'href': L.resource('view/zwrt-fix/overview.css') + '?v=1.1.0' }),
+			E('link', { 'rel': 'stylesheet', 'href': L.resource('view/zwrt-fix/overview.css') + '?v=1.2.0' }),
 			this.renderHeader(),
 			this.renderTabs(),
 			E('div', { 'id': 'zfx-body', 'class': 'zfx-body' })
@@ -655,17 +660,91 @@ return view.extend({
 		]);
 	},
 
+	showConfigAuditModal: function(res) {
+		var checks = (res && Array.isArray(res.checks)) ? res.checks : [];
+		var rows = checks.map(function(c) {
+			var cls = c.status === 'pass' ? 'zfx-sev-done' : (c.status === 'fail' ? 'zfx-sev-crit' : 'zfx-sev-muted');
+			var txt = c.status === 'pass' ? '通过' : (c.status === 'fail' ? '异常' : '跳过');
+			return E('tr', {}, [
+				E('td', {}, E('strong', {}, c.label || c.id || '')),
+				E('td', {}, E('span', { 'class': 'zfx-badge ' + cls }, txt)),
+				E('td', {}, c.detail || '')
+			]);
+		});
+		ui.showModal('系统配置语法体检报告', [
+			E('p', {}, (res && res.all_passed) ? '全部核心配置语法校验通过，未发现解析错误。' : '检测到以下配置语法异常，请根据详情定位排查：'),
+			E('table', { 'class': 'table zfx-table' }, [
+				E('tr', { 'class': 'tr table-titles' }, [
+					E('th', {}, '检查项'), E('th', {}, '状态'), E('th', {}, '诊断详情')
+				])
+			].concat(rows)),
+			E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+				E('button', { 'class': 'cbi-button cbi-button-action', 'click': ui.hideModal }, '关闭')
+			])
+		]);
+	},
+
+	showDiagBundleModal: function(res) {
+		var txt = String((res && res.content) || '');
+		var fname = String((res && res.filename) || 'zwrt-diag.txt');
+		var kb = ((Number(res && res.bytes || txt.length) || 0) / 1024).toFixed(1);
+		var copyBtn = E('button', {
+			'class': 'cbi-button',
+			'click': function() {
+				if (navigator.clipboard && navigator.clipboard.writeText) {
+					navigator.clipboard.writeText(txt).then(function() {
+						copyBtn.textContent = '已复制';
+					}).catch(function() {});
+				} else {
+					var ta = document.createElement('textarea');
+					ta.value = txt;
+					document.body.appendChild(ta);
+					ta.select();
+					try { document.execCommand('copy'); copyBtn.textContent = '已复制'; } catch (e) {}
+					document.body.removeChild(ta);
+				}
+			}
+		}, '复制脱敏文本');
+		var dlBtn = E('button', {
+			'class': 'cbi-button cbi-button-positive',
+			'click': function() {
+				try {
+					var blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
+					var url = URL.createObjectURL(blob);
+					var a = document.createElement('a');
+					a.href = url;
+					a.download = fname;
+					document.body.appendChild(a);
+					a.click();
+					document.body.removeChild(a);
+					setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+				} catch (e) {
+					ui.addNotification(null, E('p', '下载失败：' + e.message), 'danger');
+				}
+			}
+		}, '下载 .txt 诊断包');
+
+		ui.showModal('脱敏系统诊断包预览', [
+			E('p', {}, '已自动脱敏密码、密钥、Token、PPPoE 账号、IMEI/ICCID、公网 IP 及 MAC 主机段，体积 ' + kb + ' KB' + (res && res.truncated ? '（已截断至 96 KB 上限）' : '') + '。'),
+			E('pre', { 'class': 'zfx-diag-pre' }, txt),
+			E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+				E('button', { 'class': 'cbi-button', 'click': ui.hideModal }, '关闭'),
+				' ', copyBtn, ' ', dlBtn
+			])
+		]);
+	},
+
 	renderHealTab: function() {
 		var self = this;
 		var tools = [
 			{ id: 'luci_cache', title: '清理 LuCI 缓存并重载 rpcd', desc: '解决页面菜单异常、空白或缓存过期，无损重载 rpcd 并探测 uhttpd 健康。' },
-			{ id: 'net_flush', title: '刷新连接流表与 DNS 缓存', desc: '清空残留连接跟踪条目并重载 dnsmasq，快速缓解网页打不开或域名解析过期。' },
+			{ id: 'net_flush', title: '刷新卸载流表、连接与 DNS 缓存', desc: '先刷新 nftables 卸载流表 (inet fw4 ft) 再清空 conntrack 并重载 dnsmasq，彻底解决流表残留断流。' },
 			{ id: 'ntp_sync', title: '立即执行 NTP 网络校时', desc: '立即同步系统时钟，修复断电重启后时间漂移导致的 HTTPS / 证书校验失败。' },
 			{ id: 'space_clean', title: '清理软件包与临时缓存', desc: '释放 apk/opkg 缓存及孤立临时目录，腾出 Overlay 可用空间。' },
-			{ id: 'service_audit', title: '刷新关键服务健康巡检', desc: '即时复查核心系统服务与 ZWRT 服务运行状态。' }
+			{ id: 'service_audit', title: '刷新关键服务健康巡检', desc: '即时复查全部 11 项核心系统服务与 ZWRT 服务运行状态。' }
 		];
 
-		var toolCards = E('div', { 'class': 'zfx-grid' }, tools.map(function(t) {
+		var cardsList = tools.map(function(t) {
 			return E('div', { 'class': 'zfx-card' }, [
 				E('div', { 'class': 'zfx-card-title' }, t.title),
 				E('div', { 'class': 'zfx-card-desc' }, t.desc),
@@ -691,7 +770,59 @@ return view.extend({
 					}, '立即执行')
 				])
 			]);
-		}));
+		});
+
+		cardsList.push(E('div', { 'class': 'zfx-card' }, [
+			E('div', { 'class': 'zfx-card-title' }, '系统配置语法体检'),
+			E('div', { 'class': 'zfx-card-desc' }, '只读校验 fw4 防火墙、运行时 dnsmasq 配置、全量 UCI 文件及 crontab 格式，一键定位语法错误。'),
+			E('div', { 'class': 'zfx-card-actions' }, [
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': function(ev) {
+						var b = ev.currentTarget;
+						b.disabled = true;
+						callConfigAudit().then(function(r) {
+							b.disabled = false;
+							if (!r || !r.ok) {
+								ui.addNotification(null, E('p', (r && r.error) || '体检失败'), 'danger');
+								return;
+							}
+							self.showConfigAuditModal(r);
+						}).catch(function(e) {
+							b.disabled = false;
+							ui.addNotification(null, E('p', '体检失败：' + e.message), 'danger');
+						});
+					}
+				}, '开始语法体检')
+			])
+		]));
+
+		cardsList.push(E('div', { 'class': 'zfx-card' }, [
+			E('div', { 'class': 'zfx-card-title' }, '导出脱敏系统诊断包'),
+			E('div', { 'class': 'zfx-card-desc' }, '一键汇总系统、接口、服务、体检与日志并自动脱敏密码/Token/PPPoE 账号/公网 IP/MAC 主机段（上限 96 KB）。'),
+			E('div', { 'class': 'zfx-card-actions' }, [
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': function(ev) {
+						var b = ev.currentTarget;
+						b.disabled = true;
+						callDiagBundle().then(function(r) {
+							b.disabled = false;
+							if (!r || !r.ok) {
+								ui.addNotification(null, E('p', (r && r.error) || '生成诊断包失败'), 'danger');
+								return;
+							}
+							self.showDiagBundleModal(r);
+						}).catch(function(e) {
+							b.disabled = false;
+							ui.addNotification(null, E('p', '生成诊断包失败：' + e.message), 'danger');
+						});
+					}
+				}, '生成脱敏诊断包')
+			])
+		]));
+
+		var toolCards = E('div', { 'class': 'zfx-grid' }, cardsList);
 
 		var svcs = (this.svcData && Array.isArray(this.svcData.services)) ? this.svcData.services : [];
 		var topo = computeServiceTopology(svcs);

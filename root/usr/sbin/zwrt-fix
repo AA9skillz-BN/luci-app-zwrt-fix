@@ -503,7 +503,7 @@ cmd_status() {
 				  message:"90 秒看门狗就绪：补丁应用后需连续 2/2 探测通过，连续 3 次失败自动回滚"}')
 		fi
 	fi
-	jq -cn --arg version "1.1.0" --arg repo "$repo" --arg branch "$branch" \
+	jq -cn --arg version "1.2.0" --arg repo "$repo" --arg branch "$branch" \
 		--argjson use_mirror "$( [ "$use_m" = "1" ] && echo true || echo false )" \
 		--argjson auto_check "$( [ "$auto_c" = "1" ] && echo true || echo false )" \
 		--arg build_tag "$tag" --arg build_date "$bdate" --arg model "$model" --arg board "$board" \
@@ -1054,29 +1054,46 @@ cmd_audit() {
 cmd_service_audit() {
 	local tmp_s="${TMP_DIR}/.zfx-svc.$$"
 	: > "$tmp_s"
-	for svc in uhttpd rpcd dnsmasq firewall fm350d zwrt-fancontrol zwrt-behav zwrt-pbr; do
+	for svc in uhttpd rpcd cron dnsmasq firewall network fm350d zwrt-fancontrol zwrt-behav zwrt-pbr zwrt-ledsched; do
 		local inst=false run=false mode="daemon"
 		case "$svc" in
-			zwrt-behav|zwrt-pbr) mode="oneshot" ;;
+			zwrt-behav|zwrt-pbr|zwrt-ledsched) mode="oneshot" ;;
 		esac
-		if [ -x "${SR}/etc/init.d/${svc}" ]; then
-			inst=true
-			if [ -z "$SR" ]; then
-				case "$svc" in
-					firewall)
-						command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1 && run=true ;;
-					zwrt-behav)
-						(command -v nft >/dev/null 2>&1 && nft list table inet zwrt_behav >/dev/null 2>&1) \
-							|| [ "$(uci -q get zwrt_behav.main.enabled 2>/dev/null || echo 0)" = "1" ] && run=true ;;
-					zwrt-pbr)
-						(command -v nft >/dev/null 2>&1 && nft list table inet zwrt_pbr >/dev/null 2>&1) \
-							|| [ "$(uci -q get zwrt_pbr.main.enabled 2>/dev/null || echo 0)" = "1" ] && run=true ;;
-					*)
-						if pidof "$svc" >/dev/null 2>&1 || "/etc/init.d/${svc}" running >/dev/null 2>&1; then
-							run=true
-						fi ;;
-				esac
+		if [ "$svc" = "zwrt-ledsched" ]; then
+			if [ -x "${SR}/etc/init.d/zwrt-ledsched" ] || [ -x "${SR}/usr/bin/zwrt-ledsched" ] || [ -x "${SR}/usr/sbin/zwrt-ledsched" ]; then
+				inst=true
 			fi
+		elif [ -x "${SR}/etc/init.d/${svc}" ]; then
+			inst=true
+		fi
+		if [ "$inst" = "true" ] && [ -z "$SR" ]; then
+			case "$svc" in
+				firewall)
+					command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1 && run=true ;;
+				network)
+					if pidof netifd >/dev/null 2>&1 || (command -v ubus >/dev/null 2>&1 && ubus call network.interface dump >/dev/null 2>&1); then
+						run=true
+					fi ;;
+				cron)
+					if pidof crond >/dev/null 2>&1 || "/etc/init.d/cron" running >/dev/null 2>&1; then
+						run=true
+					fi ;;
+				zwrt-behav)
+					(command -v nft >/dev/null 2>&1 && nft list table inet zwrt_behav >/dev/null 2>&1) \
+						|| [ "$(uci -q get zwrt_behav.main.enabled 2>/dev/null || echo 0)" = "1" ] && run=true ;;
+				zwrt-pbr)
+					(command -v nft >/dev/null 2>&1 && nft list table inet zwrt_pbr >/dev/null 2>&1) \
+						|| [ "$(uci -q get zwrt_pbr.main.enabled 2>/dev/null || echo 0)" = "1" ] && run=true ;;
+				zwrt-ledsched)
+					if [ "$(uci -q get zwrt_dash.led.enabled 2>/dev/null || echo 0)" = "1" ] \
+						|| grep -q 'zwrt-ledsched' /etc/crontabs/root 2>/dev/null; then
+						run=true
+					fi ;;
+				*)
+					if pidof "$svc" >/dev/null 2>&1 || "/etc/init.d/${svc}" running >/dev/null 2>&1; then
+						run=true
+					fi ;;
+			esac
 		fi
 		jq -cn --arg name "$svc" --arg mode "$mode" --argjson installed "$inst" --argjson running "$run" \
 			'{name:$name,mode:$mode,installed:$installed,running:$running}' >> "$tmp_s"
@@ -1088,11 +1105,413 @@ cmd_service_audit() {
 cmd_service_restart() {
 	local svc="${1:-}"
 	valid_service "$svc" || { jq -cn '{ok:false,error:"不在白名单内的服务禁止重启"}'; return 1; }
-	if [ -z "$SR" ] && [ -x "/etc/init.d/${svc}" ]; then
-		"/etc/init.d/${svc}" restart >/dev/null 2>&1 || true
+	if [ -z "$SR" ] || [ "${ZWRT_FIX_TEST_EXEC:-0}" = "1" ]; then
+		if [ -x "${SR}/etc/init.d/${svc}" ]; then
+			"${SR}/etc/init.d/${svc}" restart >/dev/null 2>&1 || true
+		elif [ "$svc" = "zwrt-ledsched" ]; then
+			local led_bin=""
+			if [ -x "${SR}/usr/bin/zwrt-ledsched" ]; then
+				led_bin="${SR}/usr/bin/zwrt-ledsched"
+			elif [ -x "${SR}/usr/sbin/zwrt-ledsched" ]; then
+				led_bin="${SR}/usr/sbin/zwrt-ledsched"
+			elif command -v zwrt-ledsched >/dev/null 2>&1; then
+				led_bin="zwrt-ledsched"
+			fi
+			if [ -n "$led_bin" ]; then
+				"$led_bin" sync-cron >/dev/null 2>&1 || true
+				"$led_bin" apply >/dev/null 2>&1 || true
+			fi
+		fi
 	fi
 	append_audit "service_restart" "$svc" true "manual" "已重启服务 ${svc}"
 	jq -cn --arg service "$svc" '{ok:true,service:$service,message:("已触发重启服务：" + $service)}'
+}
+
+cmd_config_audit() {
+	local tmp_c="${TMP_DIR}/.zfx-ca.$$"
+	: > "$tmp_c"
+	local all_passed=true
+
+	# 1) fw4 syntax check
+	local fw_st="skip" fw_det="未安装 fw4 防火墙工具"
+	if command -v fw4 >/dev/null 2>&1; then
+		local fw_out=""
+		if fw_out=$(fw4 check 2>&1); then
+			fw_st="pass"
+			fw_det="fw4 规则语法校验通过"
+		else
+			fw_st="fail"
+			all_passed=false
+			fw_det=$(printf '%s' "$fw_out" | tr '\r\n' ' ' | cut -c1-240)
+		fi
+	fi
+	jq -cn --arg id "fw4" --arg label "防火墙 fw4 规则语法" --arg status "$fw_st" --arg detail "$fw_det" \
+		'{id:$id,label:$label,status:$status,detail:$detail}' >> "$tmp_c"
+
+	# 2) dnsmasq syntax check (prefer live /var/etc/dnsmasq.conf.* -> /tmp/etc/dnsmasq.conf.* -> bare --test)
+	local dm_st="skip" dm_det="未安装 dnsmasq"
+	if command -v dnsmasq >/dev/null 2>&1; then
+		local dm_tested=0 dm_errs="" f dm_out
+		for f in "${SR}/var/etc"/dnsmasq.conf.*; do
+			[ -f "$f" ] || continue
+			dm_tested=$((dm_tested + 1))
+			if ! dm_out=$(dnsmasq --test -C "$f" 2>&1); then
+				dm_errs="${dm_errs}${dm_errs:+; }$(basename "$f"): $(printf '%s' "$dm_out" | tr '\r\n' ' ' | cut -c1-120)"
+			fi
+		done
+		if [ "$dm_tested" -eq 0 ]; then
+			for f in "${SR}/tmp/etc"/dnsmasq.conf.*; do
+				[ -f "$f" ] || continue
+				dm_tested=$((dm_tested + 1))
+				if ! dm_out=$(dnsmasq --test -C "$f" 2>&1); then
+					dm_errs="${dm_errs}${dm_errs:+; }$(basename "$f"): $(printf '%s' "$dm_out" | tr '\r\n' ' ' | cut -c1-120)"
+				fi
+			done
+		fi
+		if [ "$dm_tested" -gt 0 ]; then
+			if [ -z "$dm_errs" ]; then
+				dm_st="pass"
+				dm_det="已校验 ${dm_tested} 份运行时 dnsmasq 配置，语法正常"
+			else
+				dm_st="fail"
+				all_passed=false
+				dm_det=$(printf '%s' "$dm_errs" | cut -c1-240)
+			fi
+		else
+			if dm_out=$(dnsmasq --test 2>&1); then
+				dm_st="pass"
+				dm_det="dnsmasq 默认配置语法校验通过"
+			else
+				dm_st="fail"
+				all_passed=false
+				dm_det=$(printf '%s' "$dm_out" | tr '\r\n' ' ' | cut -c1-240)
+			fi
+		fi
+	fi
+	jq -cn --arg id "dnsmasq" --arg label "dnsmasq 配置语法" --arg status "$dm_st" --arg detail "$dm_det" \
+		'{id:$id,label:$label,status:$status,detail:$detail}' >> "$tmp_c"
+
+	# 3) UCI /etc/config/* syntax check
+	local uci_st="skip" uci_det="未找到 uci 命令或配置目录"
+	local cfg_dir="${SR}/etc/config"
+	if command -v uci >/dev/null 2>&1 && [ -d "$cfg_dir" ]; then
+		local uci_cnt=0 uci_bad="" cf bn uci_err
+		for cf in "${cfg_dir}"/*; do
+			[ -f "$cf" ] || continue
+			bn=$(basename "$cf")
+			case "$bn" in
+				.*|*-opkg) continue ;;
+			esac
+			uci_cnt=$((uci_cnt + 1))
+			if ! uci -c "$cfg_dir" show "$bn" >/dev/null 2>&1; then
+				uci_err=$(uci -c "$cfg_dir" show "$bn" 2>&1 | head -n 2 | tr '\r\n' ' ' | cut -c1-100)
+				uci_bad="${uci_bad}${uci_bad:+; }${bn}(${uci_err})"
+			fi
+		done
+		if [ -z "$uci_bad" ]; then
+			uci_st="pass"
+			uci_det="共检查 ${uci_cnt} 份 UCI 配置文件，全部语法有效"
+		else
+			uci_st="fail"
+			all_passed=false
+			uci_det="存在解析错误：$(printf '%s' "$uci_bad" | cut -c1-220)"
+		fi
+	fi
+	jq -cn --arg id "uci" --arg label "UCI 配置文件完整性" --arg status "$uci_st" --arg detail "$uci_det" \
+		'{id:$id,label:$label,status:$status,detail:$detail}' >> "$tmp_c"
+
+	# 4) Cron root syntax check
+	local cr_st="pass" cr_det="无自定义计划任务"
+	local cr_file="${SR}/etc/crontabs/root"
+	if [ -s "$cr_file" ]; then
+		local cr_bad=""
+		cr_bad=$(LC_ALL=C awk '
+			/^[ \t]*$/ || /^[ \t]*#/ { next }
+			/^[ \t]*[A-Za-z_][A-Za-z0-9_]*=/ { next }
+			/^[ \t]*@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)[ \t]+/ {
+				if (NF < 2) bad = bad (bad ? ", " : "") "第" NR "行"
+				next
+			}
+			{
+				if (NF < 6) bad = bad (bad ? ", " : "") "第" NR "行"
+			}
+			END { print bad }
+		' "$cr_file" 2>/dev/null || true)
+		if [ -z "$cr_bad" ]; then
+			cr_st="pass"
+			cr_det="crontab 计划任务格式校验通过"
+		else
+			cr_st="fail"
+			all_passed=false
+			cr_det="crontab 字段不足（至少需 6 列）：${cr_bad}"
+		fi
+	fi
+	jq -cn --arg id "cron" --arg label "计划任务 Cron 格式" --arg status "$cr_st" --arg detail "$cr_det" \
+		'{id:$id,label:$label,status:$status,detail:$detail}' >> "$tmp_c"
+
+	jq -sc --argjson ap "$all_passed" '{ok:true,all_passed:$ap,checks:.}' "$tmp_c"
+	rm -f "$tmp_c"
+}
+
+redact_diag_text() {
+	LC_ALL=C awk '
+		function redact_auth_url(s,   low, out, rest, mstart, mlen) {
+			# 1) Authorization: Bearer/Basic ...
+			out = ""
+			rest = s
+			while (1) {
+				low = tolower(rest)
+				if (match(low, /authorization[ \t]*:[ \t]*(bearer|basic)[ \t]+[^ \t\r\n"'\'']+/)) {
+					mstart = RSTART; mlen = RLENGTH
+					out = out substr(rest, 1, mstart - 1) "Authorization: [REDACTED]"
+					rest = substr(rest, mstart + mlen)
+				} else if (match(low, /authorization[ \t]*:[ \t]+[^ \t\r\n"'\'']+/)) {
+					mstart = RSTART; mlen = RLENGTH
+					if (substr(rest, mstart, mlen) ~ /\[REDACTED\]/) {
+						out = out substr(rest, 1, mstart + mlen - 1)
+						rest = substr(rest, mstart + mlen)
+					} else {
+						out = out substr(rest, 1, mstart - 1) "Authorization: [REDACTED]"
+						rest = substr(rest, mstart + mlen)
+					}
+				} else {
+					out = out rest
+					break
+				}
+			}
+			# 2) URL credentials ://user:pass@
+			s = out; out = ""; rest = s
+			while (match(rest, /:\/\/[^\/@ \t\r\n]+:[^\/@ \t\r\n]+@/)) {
+				out = out substr(rest, 1, RSTART - 1) "://[REDACTED]@"
+				rest = substr(rest, RSTART + RLENGTH)
+			}
+			return out rest
+		}
+
+		function redact_kv(s,   low, out, rest, pfx, keypart, sep_idx, tail, vlen, mstart, mlen, ch) {
+			# UCI option/list line with sensitive key
+			low = tolower(s)
+			if (match(low, /^[ \t]*(option|list)[ \t]+(password|passwd|pass|secret|key|token|psk|private_key|preshared_key|auth|cookie|authorization|github_token|api_key|imei|iccid|imsi|username)[ \t]+/)) {
+				return substr(s, 1, RLENGTH) "\x27[REDACTED]\x27"
+			}
+			# Inline key=val / key: val (case-insensitive)
+			out = ""
+			rest = s
+			while (1) {
+				low = tolower(rest)
+				if (!match(low, /(^|[^a-z0-9_])(password|passwd|pass|secret|key|token|psk|private_key|preshared_key|auth|cookie|authorization|github_token|api_key|imei|iccid|imsi|username)[ \t]*[=:][ \t]*/)) {
+					out = out rest
+					break
+				}
+				mstart = RSTART; mlen = RLENGTH
+				pfx = substr(rest, 1, mstart + mlen - 1)
+				tail = substr(rest, mstart + mlen)
+				if (substr(tail, 1, 1) == "\x27") {
+					vlen = index(substr(tail, 2), "\x27")
+					if (vlen > 0) vlen = vlen + 1; else vlen = length(tail)
+				} else if (substr(tail, 1, 1) == "\"") {
+					vlen = index(substr(tail, 2), "\"")
+					if (vlen > 0) vlen = vlen + 1; else vlen = length(tail)
+				} else if (match(tail, /^[^ \t\r\n,;]+/)) {
+					vlen = RLENGTH
+				} else {
+					vlen = 0
+				}
+				if (vlen > 0) {
+					out = out pfx "[REDACTED]"
+					rest = substr(tail, vlen + 1)
+				} else {
+					out = out pfx
+					rest = tail
+				}
+			}
+			return out
+		}
+
+		function redact_mac(s,   out, rest, mstart, mlen, tok, prev, nxt) {
+			out = ""
+			rest = s
+			while (match(rest, /[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]/)) {
+				mstart = RSTART; mlen = RLENGTH
+				tok = substr(rest, mstart, mlen)
+				prev = (mstart > 1) ? substr(rest, mstart - 1, 1) : ""
+				nxt = substr(rest, mstart + mlen, 1)
+				if (prev ~ /[0-9a-fA-F:]/ || nxt ~ /[0-9a-fA-F:]/) {
+					out = out substr(rest, 1, mstart + mlen - 1)
+				} else {
+					out = out substr(rest, 1, mstart - 1) substr(tok, 1, 8) ":XX:XX:XX"
+				}
+				rest = substr(rest, mstart + mlen)
+			}
+			return out rest
+		}
+
+		function count_char(str, ch,   i, n) {
+			n = 0
+			for (i = 1; i <= length(str); i++) if (substr(str, i, 1) == ch) n++
+			return n
+		}
+
+		function redact_ipv6(s,   out, rest, mstart, mlen, tok, prev, nxt) {
+			out = ""
+			rest = s
+			while (match(rest, /[23][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F:]+/)) {
+				mstart = RSTART; mlen = RLENGTH
+				tok = substr(rest, mstart, mlen)
+				prev = (mstart > 1) ? substr(rest, mstart - 1, 1) : ""
+				nxt = substr(rest, mstart + mlen, 1)
+				if (prev ~ /[0-9a-fA-F:]/ || nxt ~ /[0-9a-fA-F:]/ || count_char(tok, ":") < 2) {
+					out = out substr(rest, 1, mstart + mlen - 1)
+				} else {
+					out = out substr(rest, 1, mstart - 1) "[REDACTED_IP6]"
+				}
+				rest = substr(rest, mstart + mlen)
+			}
+			return out rest
+		}
+
+		function is_safe_ipv4(tok,   a, o1, o2, o3, o4) {
+			if (split(tok, a, ".") != 4) return 1
+			if (length(a[1]) > 3 || length(a[2]) > 3 || length(a[3]) > 3 || length(a[4]) > 3) return 1
+			o1 = a[1] + 0; o2 = a[2] + 0; o3 = a[3] + 0; o4 = a[4] + 0
+			if (o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255) return 1
+			if (o1 == 10 || o1 == 127 || o1 == 255) return 1
+			if (o1 == 192 && o2 == 168) return 1
+			if (o1 == 172 && o2 >= 16 && o2 <= 31) return 1
+			if (o1 == 100 && o2 >= 64 && o2 <= 127) return 1
+			if (o1 == 169 && o2 == 254) return 1
+			if (o1 == 0 && o2 == 0 && o3 == 0 && o4 == 0) return 1
+			return 0
+		}
+
+		function redact_ipv4(s,   out, rest, mstart, mlen, tok, prev, nxt) {
+			out = ""
+			rest = s
+			while (match(rest, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+				mstart = RSTART; mlen = RLENGTH
+				tok = substr(rest, mstart, mlen)
+				prev = (mstart > 1) ? substr(rest, mstart - 1, 1) : ""
+				nxt = substr(rest, mstart + mlen, 1)
+				if (prev ~ /[0-9.]/ || nxt ~ /[0-9.]/ || is_safe_ipv4(tok)) {
+					out = out substr(rest, 1, mstart + mlen - 1)
+				} else {
+					out = out substr(rest, 1, mstart - 1) "[REDACTED_IP4]"
+				}
+				rest = substr(rest, mstart + mlen)
+			}
+			return out rest
+		}
+
+		{
+			line = $0
+			line = redact_auth_url(line)
+			line = redact_kv(line)
+			line = redact_mac(line)
+			line = redact_ipv6(line)
+			line = redact_ipv4(line)
+			print line
+		}
+	'
+}
+
+cmd_diag_bundle() {
+	local raw_f="${TMP_DIR}/.zfx-diag-raw.$$"
+	local red_f="${TMP_DIR}/.zfx-diag-red.$$"
+	local cap_f="${TMP_DIR}/.zfx-diag-cap.$$"
+	local ts_name fname
+	ts_name=$(date '+%Y%m%d-%H%M%S' 2>/dev/null || date +%s)
+	fname="zwrt-diag-${ts_name}.txt"
+
+	{
+		printf '=== ZWRT Diagnostic Bundle (Redacted) ===\n'
+		printf 'Generated: %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+		printf 'Model: %s (%s)\n' "$(current_model)" "$(current_board_name)"
+		printf 'Build: %s (date=%s)\n' "$(current_build_tag)" "$(parse_build_date "$(current_build_tag)")"
+		printf 'Kernel: %s\n' "$(uname -a 2>/dev/null || true)"
+		printf 'Uptime: %s\n\n' "$(uptime 2>/dev/null || true)"
+
+		printf '=== Storage ===\n'
+		df -h 2>/dev/null || true
+		printf '\n'
+
+		printf '=== Network Interfaces ===\n'
+		if command -v ip >/dev/null 2>&1; then
+			ip -br addr 2>/dev/null || ip addr 2>/dev/null || true
+		elif command -v ifconfig >/dev/null 2>&1; then
+			ifconfig 2>/dev/null || true
+		fi
+		printf '\n'
+
+		printf '=== Service Health Audit ===\n'
+		cmd_service_audit 2>/dev/null || true
+		printf '\n'
+
+		printf '=== Config Syntax Audit ===\n'
+		cmd_config_audit 2>/dev/null || true
+		printf '\n'
+
+		printf '=== UCI Snapshot (whitelisted configs only) ===\n'
+		local cfg_name
+		for cfg_name in network wireless dhcp firewall zwrt_fix; do
+			if [ -f "${SR}/etc/config/${cfg_name}" ]; then
+				printf -- '--- /etc/config/%s ---\n' "$cfg_name"
+				cat "${SR}/etc/config/${cfg_name}" 2>/dev/null || true
+				printf '\n'
+			fi
+		done
+
+		printf '=== Recent System Logs (tail 150) ===\n'
+		if [ -z "$SR" ] || [ "${ZWRT_FIX_TEST_EXEC:-0}" = "1" ]; then
+			if command -v logread >/dev/null 2>&1; then
+				logread 2>/dev/null | tail -n 150 || true
+			fi
+		fi
+		printf '\n'
+
+		printf '=== Kernel dmesg (tail 80) ===\n'
+		if [ -z "$SR" ] || [ "${ZWRT_FIX_TEST_EXEC:-0}" = "1" ]; then
+			if command -v dmesg >/dev/null 2>&1; then
+				dmesg 2>/dev/null | tail -n 80 || true
+			fi
+		fi
+		printf '\n'
+	} > "$raw_f"
+
+	redact_diag_text < "$raw_f" > "$red_f"
+
+	local raw_bytes cap_bytes truncated=false
+	raw_bytes=$(wc -c < "$red_f" 2>/dev/null | tr -d ' ')
+	case "$raw_bytes" in ''|*[!0-9]*) raw_bytes=0 ;; esac
+
+	if [ "$raw_bytes" -gt 98304 ]; then
+		truncated=true
+		LC_ALL=C awk -v maxb=98240 '
+			BEGIN { used = 0; stop = 0 }
+			{
+				if (stop) next
+				ln = length($0) + 1
+				if (used + ln > maxb) {
+					print "[... truncated to 96 KB limit ...]"
+					stop = 1
+					next
+				}
+				print $0
+				used += ln
+			}
+		' "$red_f" > "$cap_f"
+	else
+		cp "$red_f" "$cap_f"
+	fi
+
+	cap_bytes=$(wc -c < "$cap_f" 2>/dev/null | tr -d ' ')
+	case "$cap_bytes" in ''|*[!0-9]*) cap_bytes=0 ;; esac
+
+	jq -cn --rawfile content "$cap_f" \
+		--arg filename "$fname" \
+		--argjson bytes "$cap_bytes" \
+		--argjson truncated "$truncated" \
+		'{ok:true,redacted:true,truncated:$truncated,bytes:$bytes,filename:$filename,content:$content}'
+	rm -f "$raw_f" "$red_f" "$cap_f"
 }
 
 cmd_heal() {
@@ -1113,12 +1532,22 @@ cmd_heal() {
 			jq -cn '{ok:true,action:"luci_cache",message:"已清理 LuCI 缓存并将于 2 秒后安全重载 rpcd"}'
 			;;
 		net_flush)
-			if [ -z "$SR" ]; then
-				command -v conntrack >/dev/null 2>&1 && conntrack -F >/dev/null 2>&1 || true
-				[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+			local ft_ok=false ct_ok=false dm_ok=false
+			if [ -z "$SR" ] || [ "${ZWRT_FIX_TEST_EXEC:-0}" = "1" ]; then
+				if command -v nft >/dev/null 2>&1 && nft flush flowtable inet fw4 ft >/dev/null 2>&1; then
+					ft_ok=true
+				fi
+				if command -v conntrack >/dev/null 2>&1 && conntrack -F >/dev/null 2>&1; then
+					ct_ok=true
+				fi
+				if [ -x "${SR}/etc/init.d/dnsmasq" ] && "${SR}/etc/init.d/dnsmasq" reload >/dev/null 2>&1; then
+					dm_ok=true
+				fi
 			fi
-			append_audit "heal" "net_flush" true "ok" "已刷新连接跟踪/流表与 dnsmasq 缓存"
-			jq -cn '{ok:true,action:"net_flush",message:"已刷新连接流表并重载 dnsmasq DNS 缓存"}'
+			append_audit "heal" "net_flush" true "ok" "已刷新卸载流表/连接跟踪与 dnsmasq 缓存 (ft=${ft_ok},ct=${ct_ok},dns=${dm_ok})"
+			jq -cn --argjson ft "$ft_ok" --argjson ct "$ct_ok" --argjson dm "$dm_ok" \
+				'{ok:true,action:"net_flush",flowtable_flushed:$ft,conntrack_flushed:$ct,dnsmasq_reloaded:$dm,
+				  message:"已刷新 nftables 卸载流表、连接跟踪并重载 dnsmasq DNS 缓存"}'
 			;;
 		ntp_sync)
 			local before after
@@ -1155,6 +1584,12 @@ cmd_heal() {
 			local out
 			out=$(cmd_service_audit)
 			append_audit "heal" "service_audit" true "ok" "已执行关键服务健康巡检"
+			printf '%s\n' "$out"
+			;;
+		config_audit)
+			local out
+			out=$(cmd_config_audit)
+			append_audit "heal" "config_audit" true "ok" "已执行系统配置语法体检"
 			printf '%s\n' "$out"
 			;;
 		*)
@@ -1234,6 +1669,8 @@ main() {
 		heal)            cmd_heal "$@" ;;
 		service-audit)   cmd_service_audit ;;
 		service-restart) cmd_service_restart "$@" ;;
+		config-audit)    cmd_config_audit ;;
+		diag-bundle)     cmd_diag_bundle ;;
 		set-config)      cmd_set_config "$@" ;;
 		sync-cron)       cmd_sync_cron ;;
 		*)               jq -cn --arg c "$cmd" '{ok:false,error:("未知命令: " + $c)}'; exit 2 ;;

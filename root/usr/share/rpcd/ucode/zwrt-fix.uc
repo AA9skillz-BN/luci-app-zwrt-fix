@@ -39,7 +39,8 @@ const VALID_HEAL = {
 	net_flush: true,
 	ntp_sync: true,
 	space_clean: true,
-	service_audit: true
+	service_audit: true,
+	config_audit: true
 };
 
 const VALID_SERVICES = {
@@ -124,6 +125,18 @@ const methods = {
 	service_audit: {
 		call: function() {
 			return run_json(CLI + ' service-audit');
+		}
+	},
+
+	config_audit: {
+		call: function() {
+			return run_json(CLI + ' config-audit');
+		}
+	},
+
+	diag_bundle: {
+		call: function() {
+			return run_json(CLI + ' diag-bundle');
 		}
 	},
 

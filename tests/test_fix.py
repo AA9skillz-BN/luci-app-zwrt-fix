@@ -64,7 +64,7 @@ class ZwrtFixContractTests(unittest.TestCase):
     def test_package_contracts_and_makefile_install_harness(self):
         mk = (REPO / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-fix", mk)
-        self.assertIn("PKG_VERSION:=1.1.0", mk)
+        self.assertIn("PKG_VERSION:=1.2.0", mk)
         self.assertIn("PKGARCH:=all", mk)
         self.assertNotIn("$$f", mk)
 
@@ -79,6 +79,8 @@ class ZwrtFixContractTests(unittest.TestCase):
         acl = json.loads((REPO / "root/usr/share/rpcd/acl.d/luci-app-zwrt-fix.json").read_text(encoding="utf-8"))
         self.assertIn("luci-app-zwrt-fix", acl)
         self.assertIn("luci.zwrt_fix", acl["luci-app-zwrt-fix"]["read"]["ubus"])
+        self.assertIn("config_audit", acl["luci-app-zwrt-fix"]["read"]["ubus"]["luci.zwrt_fix"])
+        self.assertIn("diag_bundle", acl["luci-app-zwrt-fix"]["read"]["ubus"]["luci.zwrt_fix"])
         self.assertIn("luci.zwrt_fix", acl["luci-app-zwrt-fix"]["write"]["ubus"])
 
         init_txt = (REPO / "root/etc/init.d/zwrt-fix").read_text(encoding="utf-8")
@@ -87,6 +89,8 @@ class ZwrtFixContractTests(unittest.TestCase):
         uc = (REPO / "root/usr/share/rpcd/ucode/zwrt-fix.uc").read_text(encoding="utf-8")
         self.assertNotIn("/\\x00/", uc)
         self.assertNotIn("(?:", uc)
+        self.assertIsNone(re.search(r"/[^/\n]*(?<!\\)\[[^\]\n]*\\[sdwSDW][^\]\n]*\][^/\n]*/", uc))
+        self.assertIsNone(re.search(r"\.(toUpperCase|toLowerCase|startsWith|endsWith|includes)\(", uc))
 
         for sh_rel in ("root/usr/sbin/zwrt-fix", "root/etc/init.d/zwrt-fix", "root/etc/uci-defaults/99-zwrt-fix"):
             res = subprocess.run(["sh", "-n", str(REPO / sh_rel)], capture_output=True, text=True)
@@ -748,9 +752,9 @@ esac
         sr, bin_dir, env = make_env(self.tmp)
         cli = str(REPO / "root/usr/sbin/zwrt-fix")
 
-        # 1) Fresh status returns version 1.1.0 and standby watchdog
+        # 1) Fresh status returns version 1.2.0 and standby watchdog
         st0 = json.loads(subprocess.check_output(["sh", cli, "status"], env=env, text=True))
-        self.assertEqual(st0["version"], "1.1.0")
+        self.assertEqual(st0["version"], "1.2.0")
         self.assertEqual(st0["watchdog"]["state"], "standby")
 
         # Seed manifest with ok, fail, reboot, and async patches
@@ -952,6 +956,235 @@ console.log('fix-viz-ok');
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("fix-viz-ok", res.stdout)
 
+    def test_v120_flowtable_flush_11_services_config_audit_and_redacted_diag(self):
+        sr, bin_dir, env = make_env(self.tmp)
+        cli = str(REPO / "root/usr/sbin/zwrt-fix")
+        exec_env = dict(env, ZWRT_FIX_TEST_EXEC="1")
+
+        # 1) net_flush runs nft flush flowtable inet fw4 ft BEFORE conntrack -F and dnsmasq reload
+        call_log = self.tmp / "net_flush.log"
+        write_lf(
+            bin_dir / "nft",
+            f'#!/bin/sh\nprintf "nft %s\\n" "$*" >> "{call_log.as_posix()}"\nexit 0\n',
+        ).chmod(0o755)
+        write_lf(
+            bin_dir / "conntrack",
+            f'#!/bin/sh\nprintf "conntrack %s\\n" "$*" >> "{call_log.as_posix()}"\nexit 0\n',
+        ).chmod(0o755)
+        (sr / "etc/init.d").mkdir(parents=True, exist_ok=True)
+        write_lf(
+            sr / "etc/init.d/dnsmasq",
+            f'#!/bin/sh\nprintf "dnsmasq-init %s\\n" "$*" >> "{call_log.as_posix()}"\nexit 0\n',
+        ).chmod(0o755)
+        nf = json.loads(subprocess.check_output(["sh", cli, "heal", "net_flush"], env=exec_env, text=True))
+        self.assertTrue(nf["ok"], nf)
+        self.assertTrue(nf.get("flowtable_flushed"))
+        self.assertTrue(nf.get("conntrack_flushed"))
+        self.assertTrue(nf.get("dnsmasq_reloaded"))
+        lines = call_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines, ["nft flush flowtable inet fw4 ft", "conntrack -F", "dnsmasq-init reload"])
+
+        # 2) Full 11-service audit + zwrt-ledsched fallback restart + Node 3-tier topology mapping
+        for svc in ("uhttpd", "rpcd", "cron", "firewall", "network", "fm350d", "zwrt-fancontrol", "zwrt-behav", "zwrt-pbr"):
+            write_lf(sr / f"etc/init.d/{svc}", "#!/bin/sh\nexit 0\n").chmod(0o755)
+        led_log = self.tmp / "ledsched.log"
+        (sr / "usr/bin").mkdir(parents=True, exist_ok=True)
+        write_lf(
+            sr / "usr/bin/zwrt-ledsched",
+            f'#!/bin/sh\nprintf "ledsched %s\\n" "$*" >> "{led_log.as_posix()}"\nexit 0\n',
+        ).chmod(0o755)
+        write_lf(
+            bin_dir / "zwrt-ledsched",
+            f'#!/bin/sh\nprintf "ledsched %s\\n" "$*" >> "{led_log.as_posix()}"\nexit 0\n',
+        ).chmod(0o755)
+        sa = json.loads(subprocess.check_output(["sh", cli, "service-audit"], env=env, text=True))
+        self.assertTrue(sa["ok"])
+        expected_11 = [
+            "uhttpd", "rpcd", "cron", "dnsmasq", "firewall", "network",
+            "fm350d", "zwrt-fancontrol", "zwrt-behav", "zwrt-pbr", "zwrt-ledsched",
+        ]
+        by_name = {s["name"]: s for s in sa["services"]}
+        self.assertEqual(set(by_name.keys()), set(expected_11))
+        self.assertEqual(by_name["zwrt-ledsched"]["mode"], "oneshot")
+        self.assertTrue(by_name["zwrt-ledsched"]["installed"])
+
+        lr = json.loads(subprocess.check_output(["sh", cli, "service-restart", "zwrt-ledsched"], env=exec_env, text=True))
+        self.assertTrue(lr["ok"])
+        self.assertEqual(led_log.read_text(encoding="utf-8").splitlines(), ["ledsched sync-cron", "ledsched apply"])
+
+        node = shutil.which("node")
+        if node:
+            js_path = (REPO / "htdocs/luci-static/resources/view/zwrt-fix/overview.js").as_posix()
+            topo_script = f"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync({json.dumps(js_path)}, 'utf8').replace(/^'require .*';$/gm, '');
+const mod = new Function('view', 'rpc', 'ui', 'L', 'E', src)(
+  {{ extend: (o) => o }}, {{ declare: () => () => Promise.resolve({{}}) }},
+  {{ showModal: () => {{}}, hideModal: () => {{}}, addNotification: () => {{}} }},
+  {{ resource: (p) => p }}, () => ({{}})
+);
+const svcs = {json.dumps(sa["services"])};
+const topo = mod.computeServiceTopology(svcs);
+assert.strictEqual(topo.tiers[0].items.length, 3, 'control tier must have uhttpd/rpcd/cron');
+assert.strictEqual(topo.tiers[1].items.length, 4, 'network tier must have dnsmasq/firewall/network/fm350d');
+assert.strictEqual(topo.tiers[2].items.length, 4, 'modules tier must have 4 zwrt modules');
+for (const tier of topo.tiers) {{
+  for (const it of tier.items) {{
+    assert.notStrictEqual(it.label, it.name, 'missing SERVICE_META label for ' + it.name);
+  }}
+}}
+assert.ok(src.includes('?v=1.2.0'), 'overview.js must bump CSS ?v=1.2.0');
+assert.ok(src.includes('config_audit') && src.includes('diag_bundle'), 'overview.js must wire config_audit and diag_bundle');
+console.log('topo-11-ok');
+"""
+            res_n = subprocess.run([node, "-e", topo_script], capture_output=True, text=True)
+            self.assertEqual(res_n.returncode, 0, res_n.stderr + res_n.stdout)
+            self.assertIn("topo-11-ok", res_n.stdout)
+
+        # 3) config-audit: live /var/etc/dnsmasq.conf.*, broken UCI, malformed cron, ignoring -opkg & hidden
+        (sr / "var/etc").mkdir(parents=True, exist_ok=True)
+        dm_conf = write_lf(sr / "var/etc/dnsmasq.conf.cfg01411c", "port=53\n")
+        write_lf(sr / "etc/config/network", "config interface 'lan'\n\toption ipaddr '192.168.88.1'\n")
+        write_lf(sr / "etc/config/broken", "config bad 'x\n")
+        write_lf(sr / "etc/config/network-opkg", "BROKEN OPKG FILE MUST BE IGNORED\n")
+        write_lf(sr / "etc/config/.hidden", "HIDDEN MUST BE IGNORED\n")
+        (sr / "etc/crontabs").mkdir(parents=True, exist_ok=True)
+        write_lf(sr / "etc/crontabs/root", "# comment\n45 4 * * * /usr/sbin/zwrt-fix check --cache\n1 2 /bin/broken\n")
+
+        dm_log = self.tmp / "dnsmasq.log"
+        uci_log = self.tmp / "uci.log"
+        write_lf(bin_dir / "fw4", "#!/bin/sh\necho 'fw4 syntax ok'\nexit 0\n").chmod(0o755)
+        write_lf(
+            bin_dir / "dnsmasq",
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{dm_log.as_posix()}"\necho "dnsmasq: syntax check OK."\nexit 0\n',
+        ).chmod(0o755)
+        write_lf(
+            bin_dir / "uci",
+            f"""#!/bin/sh
+printf "%s\\n" "$*" >> "{uci_log.as_posix()}"
+for a in "$@"; do
+  if [ "$a" = "broken" ]; then
+    echo "uci: Parse error (unterminated string) at line 1" >&2
+    exit 1
+  fi
+done
+echo "ok"
+exit 0
+""",
+        ).chmod(0o755)
+
+        ca_fail = json.loads(subprocess.check_output(["sh", cli, "config-audit"], env=exec_env, text=True))
+        self.assertTrue(ca_fail["ok"])
+        self.assertFalse(ca_fail["all_passed"])
+        checks_by_id = {c["id"]: c for c in ca_fail["checks"]}
+        self.assertEqual(checks_by_id["fw4"]["status"], "pass")
+        self.assertEqual(checks_by_id["dnsmasq"]["status"], "pass")
+        self.assertIn(f"-C {dm_conf.as_posix()}", dm_log.read_text(encoding="utf-8"))
+        self.assertEqual(checks_by_id["uci"]["status"], "fail")
+        self.assertIn("broken", checks_by_id["uci"]["detail"])
+        uci_calls = uci_log.read_text(encoding="utf-8")
+        self.assertNotIn("network-opkg", uci_calls)
+        self.assertNotIn(".hidden", uci_calls)
+        self.assertEqual(checks_by_id["cron"]["status"], "fail")
+        self.assertIn("3", checks_by_id["cron"]["detail"])
+
+        # Heal config_audit wrapper + clean state + bare dnsmasq --test fallback
+        (sr / "etc/config/broken").unlink()
+        write_lf(sr / "etc/crontabs/root", "# ok\n45 4 * * * /usr/sbin/zwrt-fix check --cache\n")
+        dm_conf.unlink()
+        dm_log.write_text("", encoding="utf-8")
+        ca_ok = json.loads(subprocess.check_output(["sh", cli, "heal", "config_audit"], env=exec_env, text=True))
+        self.assertTrue(ca_ok["ok"])
+        self.assertTrue(ca_ok["all_passed"], ca_ok)
+        self.assertIn("--test", dm_log.read_text(encoding="utf-8"))
+        self.assertNotIn("-C", dm_log.read_text(encoding="utf-8"))
+
+        # 4) diag-bundle zero-leak redaction + BusyBox ip fallback + 96 KB cap
+        write_lf(sr / "etc/shadow", "root:$6$SHADOW_LEAK_XYZ:19000:0:99999:7:::\n")
+        write_lf(sr / "etc/zwrt-ota/github_token", "ghp_OTA_TOKEN_LEAK_999\n")
+        write_lf(sr / "etc/zwrt-store/github_token", "ghp_STORE_TOKEN_LEAK_888\n")
+        write_lf(sr / "etc/dropbear/dropbear_ed25519_host_key", "DROPBEAR_PRIV_LEAK\n")
+        write_lf(sr / "etc/uhttpd.key", "UHTTPD_PRIV_LEAK\n")
+        write_lf(sr / "etc/openclash/config/sub.yaml", "OPENCLASH_SUB_LEAK\n")
+        write_lf(
+            sr / "etc/config/network",
+            "config interface 'lan'\n"
+            "\toption ipaddr '192.168.88.1'\n"
+            "\toption netmask '255.255.255.0'\n"
+            "config interface 'wan'\n"
+            "\toption proto 'pppoe'\n"
+            "\toption username '13800138000@163.gd'\n"
+            "\toption password 's3cr3t_pppoe_pw'\n",
+        )
+        write_lf(
+            sr / "etc/config/wireless",
+            "config wifi-iface 'default_radio0'\n"
+            "\toption ssid 'ZWRT-Home-5G'\n"
+            "\toption key 'wifipass_99'\n",
+        )
+        write_lf(
+            bin_dir / "ip",
+            """#!/bin/sh
+if [ "$1" = "-br" ]; then
+  echo "Option '-br' is unknown" >&2
+  exit 1
+fi
+cat <<'EOF'
+1: lo: <LOOPBACK,UP>
+    inet 127.0.0.1/8 scope host lo
+    inet6 ::1/128 scope host
+2: br-lan: <BROADCAST,UP>
+    link/ether aa:bb:cc:11:22:33 brd ff:ff:ff:ff:ff:ff
+    inet 192.168.88.1/24 scope global br-lan
+    inet6 fd00::1/64 scope global
+    inet6 fe80::1/64 scope link
+3: pppoe-wan: <POINTOPOINT,UP>
+    inet 203.0.113.42/32 scope global pppoe-wan
+    inet 100.64.1.2/32 scope global cgnat
+    inet6 240e:390:1234::5/64 scope global
+EOF
+""",
+        ).chmod(0o755)
+        log_payload = self.tmp / "logread.txt"
+        write_lf(
+            log_payload,
+            "Sat Dec 27 12:00:00 kern.info curl: Authorization: Bearer ghp_secret123\n"
+            "Sat Dec 27 12:00:01 kern.info fetch: https://admin:topsecret@example.com/feed\n"
+            "Sat Dec 27 12:00:02 daemon.info fm350d: IMEI: 861234567890123 ICCID=89860123456789012345 IMSI: 460001234567890\n"
+            "Sat Dec 27 12:00:03 daemon.info net: lan=10.0.0.1 dmz=172.16.5.1 link=169.254.1.1 any=0.0.0.0 wan=198.51.100.7\n",
+        )
+        write_lf(bin_dir / "logread", f'#!/bin/sh\ncat "{log_payload.as_posix()}"\n').chmod(0o755)
+        write_lf(bin_dir / "dmesg", "#!/bin/sh\necho 'Linux kernel boot ok'\n").chmod(0o755)
+
+        diag = json.loads(subprocess.check_output(["sh", cli, "diag-bundle"], env=exec_env, text=True))
+        self.assertTrue(diag["ok"], diag)
+        self.assertTrue(diag["redacted"])
+        content = diag["content"]
+        self.assertLessEqual(len(content.encode("utf-8")), 98304)
+        self.assertLessEqual(diag["bytes"], 98304)
+        for forbidden in (
+            "s3cr3t_pppoe_pw", "wifipass_99", "13800138000@163.gd", "ghp_secret123",
+            "topsecret", "203.0.113.42", "198.51.100.7", "240e:390:1234::5",
+            "aa:bb:cc:11:22:33", "861234567890123", "89860123456789012345", "460001234567890",
+            "SHADOW_LEAK", "OTA_TOKEN_LEAK", "STORE_TOKEN_LEAK",
+            "DROPBEAR_PRIV_LEAK", "UHTTPD_PRIV_LEAK", "OPENCLASH_SUB_LEAK",
+        ):
+            self.assertNotIn(forbidden, content, f"Secret leaked in diag-bundle: {forbidden}")
+        for preserved in (
+            "192.168.88.1", "255.255.255.0", "10.0.0.1", "172.16.5.1", "100.64.1.2",
+            "127.0.0.1", "169.254.1.1", "0.0.0.0", "fd00::1", "fe80::1",
+            "aa:bb:cc:XX:XX:XX", "ZWRT-Home-5G", "[REDACTED]", "[REDACTED_IP4]", "[REDACTED_IP6]",
+        ):
+            self.assertIn(preserved, content, f"Expected safe value missing in diag-bundle: {preserved}")
+
+        # Verify 96 KB cap truncation (150 lines x 1000B = 150 KB > 96 KB)
+        write_lf(log_payload, ("A" * 1000 + "\n") * 150)
+        diag_big = json.loads(subprocess.check_output(["sh", cli, "diag-bundle"], env=exec_env, text=True))
+        self.assertTrue(diag_big["ok"])
+        self.assertTrue(diag_big["truncated"])
+        self.assertLessEqual(len(diag_big["content"].encode("utf-8")), 98304)
+
 
 @unittest.skipUnless(UCODE, "ucode runtime required")
 class ZwrtFixRpcTests(unittest.TestCase):
@@ -975,6 +1208,9 @@ assert(api.undo.call({ args: { id: 'bad;id', force: false } }).ok == false);
 assert(api.undo.call({ args: { id: 'fix-20261222-test', force: true } }).ok == true);
 assert(api.heal.call({ args: { action: 'rm -rf /' } }).ok == false);
 assert(api.heal.call({ args: { action: 'luci_cache' } }).ok == true);
+assert(api.heal.call({ args: { action: 'config_audit' } }).ok == true);
+assert(api.config_audit.call().ok == true);
+assert(api.diag_bundle.call().ok == true);
 assert(api.service_restart.call({ args: { service: 'dropbear' } }).ok == false);
 assert(api.service_restart.call({ args: { service: 'rpcd' } }).ok == true);
 assert(api.set_config.call({ args: { repo: 'bad repo;id', branch: 'main', use_mirror: true, auto_check: true } }).ok == false);
