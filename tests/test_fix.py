@@ -1048,6 +1048,8 @@ console.log('topo-11-ok');
         write_lf(sr / "etc/config/network", "config interface 'lan'\n\toption ipaddr '192.168.88.1'\n")
         write_lf(sr / "etc/config/broken", "config bad 'x\n")
         write_lf(sr / "etc/config/network-opkg", "BROKEN OPKG FILE MUST BE IGNORED\n")
+        write_lf(sr / "etc/config/network.apk-new", "BROKEN APK-NEW FILE MUST BE IGNORED\n")
+        write_lf(sr / "etc/config/firewall.zwrt-bak", "BROKEN ZWRT-BAK FILE MUST BE IGNORED\n")
         write_lf(sr / "etc/config/.hidden", "HIDDEN MUST BE IGNORED\n")
         (sr / "etc/crontabs").mkdir(parents=True, exist_ok=True)
         write_lf(sr / "etc/crontabs/root", "# comment\n45 4 * * * /usr/sbin/zwrt-fix check --cache\n1 2 /bin/broken\n")
@@ -1085,6 +1087,8 @@ exit 0
         self.assertIn("broken", checks_by_id["uci"]["detail"])
         uci_calls = uci_log.read_text(encoding="utf-8")
         self.assertNotIn("network-opkg", uci_calls)
+        self.assertNotIn("network.apk-new", uci_calls)
+        self.assertNotIn("firewall.zwrt-bak", uci_calls)
         self.assertNotIn(".hidden", uci_calls)
         self.assertEqual(checks_by_id["cron"]["status"], "fail")
         self.assertIn("3", checks_by_id["cron"]["detail"])
@@ -1121,7 +1125,9 @@ exit 0
             sr / "etc/config/wireless",
             "config wifi-iface 'default_radio0'\n"
             "\toption ssid 'ZWRT-Home-5G'\n"
-            "\toption key 'wifipass_99'\n",
+            "\toption key 'wifipass_99'\n"
+            "\toption wifi_key 'wk_secret_5'\n"
+            "\toption auth_pass 'ap_secret_6'\n",
         )
         write_lf(
             bin_dir / "ip",
@@ -1152,7 +1158,10 @@ EOF
             "Sat Dec 27 12:00:00 kern.info curl: Authorization: Bearer ghp_secret123\n"
             "Sat Dec 27 12:00:01 kern.info fetch: https://admin:topsecret@example.com/feed\n"
             "Sat Dec 27 12:00:02 daemon.info fm350d: IMEI: 861234567890123 ICCID=89860123456789012345 IMSI: 460001234567890\n"
-            "Sat Dec 27 12:00:03 daemon.info net: lan=10.0.0.1 dmz=172.16.5.1 link=169.254.1.1 any=0.0.0.0 wan=198.51.100.7\n",
+            "Sat Dec 27 12:00:03 daemon.info net: lan=10.0.0.1 dmz=172.16.5.1 link=169.254.1.1 any=0.0.0.0 wan=198.51.100.7\n"
+            'Sat Dec 27 12:00:04 daemon.info api: {"password":"json_pw_123","token": "ghp_json_tok","api_key":"ak_json_99","username":"138json@isp"}\n'
+            "Sat Dec 27 12:00:05 daemon.info oauth: access_token=at_secret_1 client_secret=cs_secret_2 ddns_password=dp_secret_3 session_cookie=sc_secret_4\n"
+            "Sat Dec 27 12:00:06 daemon.info safe: bypass=1 monkey=ok author=zwrt hotkey=f1\n",
         )
         write_lf(bin_dir / "logread", f'#!/bin/sh\ncat "{log_payload.as_posix()}"\n').chmod(0o755)
         write_lf(bin_dir / "dmesg", "#!/bin/sh\necho 'Linux kernel boot ok'\n").chmod(0o755)
@@ -1164,8 +1173,11 @@ EOF
         self.assertLessEqual(len(content.encode("utf-8")), 98304)
         self.assertLessEqual(diag["bytes"], 98304)
         for forbidden in (
-            "s3cr3t_pppoe_pw", "wifipass_99", "13800138000@163.gd", "ghp_secret123",
-            "topsecret", "203.0.113.42", "198.51.100.7", "240e:390:1234::5",
+            "s3cr3t_pppoe_pw", "wifipass_99", "wk_secret_5", "ap_secret_6",
+            "13800138000@163.gd", "ghp_secret123", "topsecret",
+            "json_pw_123", "ghp_json_tok", "ak_json_99", "138json@isp",
+            "at_secret_1", "cs_secret_2", "dp_secret_3", "sc_secret_4",
+            "203.0.113.42", "198.51.100.7", "240e:390:1234::5",
             "aa:bb:cc:11:22:33", "861234567890123", "89860123456789012345", "460001234567890",
             "SHADOW_LEAK", "OTA_TOKEN_LEAK", "STORE_TOKEN_LEAK",
             "DROPBEAR_PRIV_LEAK", "UHTTPD_PRIV_LEAK", "OPENCLASH_SUB_LEAK",
@@ -1174,9 +1186,14 @@ EOF
         for preserved in (
             "192.168.88.1", "255.255.255.0", "10.0.0.1", "172.16.5.1", "100.64.1.2",
             "127.0.0.1", "169.254.1.1", "0.0.0.0", "fd00::1", "fe80::1",
-            "aa:bb:cc:XX:XX:XX", "ZWRT-Home-5G", "[REDACTED]", "[REDACTED_IP4]", "[REDACTED_IP6]",
+            "aa:bb:cc:XX:XX:XX", "ZWRT-Home-5G", "bypass=1", "monkey=ok", "author=zwrt", "hotkey=f1",
+            "[REDACTED]", "[REDACTED_IP4]", "[REDACTED_IP6]",
         ):
             self.assertIn(preserved, content, f"Expected safe value missing in diag-bundle: {preserved}")
+
+        # Review fix (Minor #1 promoted): diag-bundle temp files use umask 077 + trap cleanup
+        fix_src = (REPO / "root/usr/sbin/zwrt-fix").read_text(encoding="utf-8")
+        self.assertIn("trap 'rm -f \"${raw_f:-}\" \"${red_f:-}\" \"${cap_f:-}\"' EXIT INT TERM", fix_src)
 
         # Verify 96 KB cap truncation (150 lines x 1000B = 150 KB > 96 KB)
         write_lf(log_payload, ("A" * 1000 + "\n") * 150)

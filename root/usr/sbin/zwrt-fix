@@ -1200,7 +1200,7 @@ cmd_config_audit() {
 			[ -f "$cf" ] || continue
 			bn=$(basename "$cf")
 			case "$bn" in
-				.*|*-opkg) continue ;;
+				.*|*-opkg|*.apk-new|*.zwrt-bak) continue ;;
 			esac
 			uci_cnt=$((uci_cnt + 1))
 			if ! uci -c "$cfg_dir" show "$bn" >/dev/null 2>&1; then
@@ -1288,36 +1288,37 @@ redact_diag_text() {
 			return out rest
 		}
 
-		function redact_kv(s,   low, out, rest, pfx, keypart, sep_idx, tail, vlen, mstart, mlen, ch) {
-			# UCI option/list line with sensitive key
+		function redact_kv(s,   low, out, rest, pfx, tail, vlen, mstart, mlen, qch) {
+			# UCI option/list line with sensitive key (standalone or *_suffix, optional quotes)
 			low = tolower(s)
-			if (match(low, /^[ \t]*(option|list)[ \t]+(password|passwd|pass|secret|key|token|psk|private_key|preshared_key|auth|cookie|authorization|github_token|api_key|imei|iccid|imsi|username)[ \t]+/)) {
+			if (match(low, /^[ \t]*(option|list)[ \t]+["'\'']?([a-z0-9_-]*_)?(password|passwd|pass|secret|key|token|psk|auth|cookie|authorization|imei|iccid|imsi|username)["'\'']?[ \t]+/)) {
 				return substr(s, 1, RLENGTH) "\x27[REDACTED]\x27"
 			}
-			# Inline key=val / key: val (case-insensitive)
+			# Inline key=val / key: val / JSON "key": "val" (case-insensitive, standalone or *_suffix)
 			out = ""
 			rest = s
 			while (1) {
 				low = tolower(rest)
-				if (!match(low, /(^|[^a-z0-9_])(password|passwd|pass|secret|key|token|psk|private_key|preshared_key|auth|cookie|authorization|github_token|api_key|imei|iccid|imsi|username)[ \t]*[=:][ \t]*/)) {
+				if (!match(low, /(^|[^a-z0-9_])([a-z0-9_-]*_)?(password|passwd|pass|secret|key|token|psk|auth|cookie|authorization|imei|iccid|imsi|username)["'\'']?[ \t]*[=:][ \t]*/)) {
 					out = out rest
 					break
 				}
 				mstart = RSTART; mlen = RLENGTH
 				pfx = substr(rest, 1, mstart + mlen - 1)
 				tail = substr(rest, mstart + mlen)
-				if (substr(tail, 1, 1) == "\x27") {
+				qch = substr(tail, 1, 1)
+				if (qch == "\x27") {
 					vlen = index(substr(tail, 2), "\x27")
 					if (vlen > 0) vlen = vlen + 1; else vlen = length(tail)
-				} else if (substr(tail, 1, 1) == "\"") {
+					out = out pfx "\x27[REDACTED]\x27"
+					rest = substr(tail, vlen + 1)
+				} else if (qch == "\"") {
 					vlen = index(substr(tail, 2), "\"")
 					if (vlen > 0) vlen = vlen + 1; else vlen = length(tail)
-				} else if (match(tail, /^[^ \t\r\n,;]+/)) {
+					out = out pfx "\"[REDACTED]\""
+					rest = substr(tail, vlen + 1)
+				} else if (match(tail, /^[^ \t\r\n,;"'\''}\]]+/)) {
 					vlen = RLENGTH
-				} else {
-					vlen = 0
-				}
-				if (vlen > 0) {
 					out = out pfx "[REDACTED]"
 					rest = substr(tail, vlen + 1)
 				} else {
@@ -1414,10 +1415,12 @@ redact_diag_text() {
 	'
 }
 
-cmd_diag_bundle() {
+cmd_diag_bundle() (
+	umask 077
 	local raw_f="${TMP_DIR}/.zfx-diag-raw.$$"
 	local red_f="${TMP_DIR}/.zfx-diag-red.$$"
 	local cap_f="${TMP_DIR}/.zfx-diag-cap.$$"
+	trap 'rm -f "${raw_f:-}" "${red_f:-}" "${cap_f:-}"' EXIT INT TERM
 	local ts_name fname
 	ts_name=$(date '+%Y%m%d-%H%M%S' 2>/dev/null || date +%s)
 	fname="zwrt-diag-${ts_name}.txt"
@@ -1512,7 +1515,7 @@ cmd_diag_bundle() {
 		--argjson truncated "$truncated" \
 		'{ok:true,redacted:true,truncated:$truncated,bytes:$bytes,filename:$filename,content:$content}'
 	rm -f "$raw_f" "$red_f" "$cap_f"
-}
+)
 
 cmd_heal() {
 	local act="${1:-}"
